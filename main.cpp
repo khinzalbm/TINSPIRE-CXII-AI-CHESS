@@ -481,6 +481,7 @@ static const TimeCtrl TIME_CTRLS[5] = {
 // CHESS ENGINE CORE
 // ============================================================================
 static const int PIECE_VAL[7] = {0, 100, 320, 330, 500, 900, 20000};
+static const int MAT_PTS[7]   = {0, 1, 3, 3, 5, 9, 0};
 static const char* PIECE_LTR[7] = {"", "", "N", "B", "R", "Q", "K"};
 
 static const int PST[7][64] = {
@@ -952,6 +953,16 @@ static int evaluate(const Position& pos) {
     return score;
 }
 
+static int getMaterialDiffWhite(const Position& pos) {
+    int diff = 0;
+    for (int s = 0; s < 64; ++s) {
+        int p = pos.sq[s];
+        if (p > 0) diff += MAT_PTS[p];
+        else if (p < 0) diff -= MAT_PTS[-p];
+    }
+    return diff;
+}
+
 static uint64_t gRepHashes[260];
 static int gRepN = 0;
 
@@ -1275,6 +1286,63 @@ static void formatMove(const Position& pos, const Move& m, char* out) {
         snprintf(out, 16, "%s%c%c%c%c%c", PIECE_LTR[pt], f1, r1, sep, f2, r2);
 }
 
+// Standard Algebraic Notation (SAN) for PGN export
+static void formatSAN(Position pos, const Move& m, char* out, int sz) {
+    char tmp[12];
+    int idx = 0;
+    if (m.flags & FL_CASTLE) {
+        strcpy(tmp, ((m.to & 7) == 6) ? "O-O" : "O-O-O");
+        idx = (int)strlen(tmp);
+    } else {
+        int pt = abs(pos.sq[m.from]);
+        bool isCap = (m.flags & (FL_CAP | FL_EP)) != 0;
+        if (pt == 1) {
+            if (isCap) tmp[idx++] = (char)('a' + (m.from & 7));
+        } else {
+            tmp[idx++] = PIECE_LTR[pt][0];
+            if (pt >= 2 && pt <= 5) {
+                Move leg[256];
+                int n = genMoves(pos, leg, false);
+                bool ambig = false, sameFile = false, sameRank = false;
+                for (int i = 0; i < n; ++i) {
+                    if (leg[i].to == m.to && leg[i].from != m.from && pos.sq[leg[i].from] == pos.sq[m.from]) {
+                        ambig = true;
+                        if ((leg[i].from & 7) == (m.from & 7)) sameFile = true;
+                        if ((leg[i].from >> 3) == (m.from >> 3)) sameRank = true;
+                    }
+                }
+                if (ambig) {
+                    if (!sameFile) tmp[idx++] = (char)('a' + (m.from & 7));
+                    else if (!sameRank) tmp[idx++] = (char)('8' - (m.from >> 3));
+                    else {
+                        tmp[idx++] = (char)('a' + (m.from & 7));
+                        tmp[idx++] = (char)('8' - (m.from >> 3));
+                    }
+                }
+            }
+        }
+        if (isCap) tmp[idx++] = 'x';
+        tmp[idx++] = (char)('a' + (m.to & 7));
+        tmp[idx++] = (char)('8' - (m.to >> 3));
+        if (m.flags & FL_PROMO) {
+            tmp[idx++] = '=';
+            tmp[idx++] = PIECE_LTR[m.promo][0];
+        }
+        tmp[idx] = 0;
+    }
+
+    Undo u;
+    makeMove(pos, m, u);
+    if (inCheck(pos, pos.side)) {
+        Move opp[256];
+        int oppN = genMoves(pos, opp, false);
+        if (idx < 10) tmp[idx++] = (oppN == 0) ? '#' : '+';
+        tmp[idx] = 0;
+    }
+    unmakeMove(pos, m, u);
+    snprintf(out, sz, "%s", tmp);
+}
+
 static void extractPV(Position pos, char* outBuf, int bufSz, int maxPlies = 5) {
     outBuf[0] = 0;
     for (int p = 0; p < maxPlies; ++p) {
@@ -1349,7 +1417,7 @@ static void buildTacticalTip(Position pos, const Move& m, int evalWhite, char* o
 }
 
 // ============================================================================
-// 12 VERIFIED TACTICS / PUZZLES & FEN IMPORT / EXPORT
+// 12 VERIFIED TACTICS / PUZZLES & FULL 6-FIELD FEN IMPORT / EXPORT
 // ============================================================================
 struct Puzzle {
     const char* name;
@@ -1372,11 +1440,12 @@ static const Puzzle PUZZLES[12] = {
     {"Queen Backrank",  "6k1/5ppp/8/8/8/8/2Q2PPP/3R2K1 w - - 0 1",                      50,  2}
 };
 
-static bool loadFEN(Position& pos, const char* fen) {
+static bool loadFEN(Position& pos, const char* fen, int* outFullMove = nullptr) {
     memset(pos.sq, 0, 64);
     pos.castling = 0; pos.epSq = -1; pos.halfMove = 0; pos.side = 1;
     int sq = 0;
     const char* p = fen;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
     while (*p && *p != ' ' && sq < 64) {
         if (*p == '/') { p++; continue; }
         if (*p >= '1' && *p <= '8') { sq += (*p - '0'); p++; continue; }
@@ -1386,20 +1455,40 @@ static bool loadFEN(Position& pos, const char* fen) {
             case 'R': v =  4; break; case 'Q': v =  5; break; case 'K': v =  6; break;
             case 'p': v = -1; break; case 'n': v = -2; break; case 'b': v = -3; break;
             case 'r': v = -4; break; case 'q': v = -5; break; case 'k': v = -6; break;
+            default: return false;
         }
         pos.sq[sq++] = v;
         p++;
     }
-    if (*p == ' ') p++;
-    pos.side = (*p == 'b') ? -1 : 1;
+    if (sq != 64) return false;
+    while (*p == ' ') p++;
+    if (*p == 'b' || *p == 'B') pos.side = -1;
+    else pos.side = 1;
     while (*p && *p != ' ') p++;
-    if (*p == ' ') p++;
+    while (*p == ' ') p++;
     while (*p && *p != ' ') {
         if (*p == 'K') pos.castling |= 1;
         else if (*p == 'Q') pos.castling |= 2;
         else if (*p == 'k') pos.castling |= 4;
         else if (*p == 'q') pos.castling |= 8;
         p++;
+    }
+    while (*p == ' ') p++;
+    if (*p >= 'a' && *p <= 'h' && p[1] >= '1' && p[1] <= '8') {
+        int fc = *p - 'a';
+        int fr = '8' - p[1];
+        pos.epSq = (int8_t)((fr << 3) | fc);
+    }
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    if (*p >= '0' && *p <= '9') {
+        pos.halfMove = (uint8_t)std::min(255, atoi(p));
+        while (*p && *p != ' ') p++;
+    }
+    while (*p == ' ') p++;
+    if (outFullMove) {
+        int fm = (*p >= '0' && *p <= '9') ? atoi(p) : 1;
+        *outFullMove = std::max(1, fm);
     }
     pos.hash = computeHash(pos);
     return true;
@@ -1448,7 +1537,7 @@ static void buildFEN(const Position& pos, int fullMove, char* out, int sz) {
 }
 
 // ============================================================================
-// PERSISTENT STATS, SAVE FILES & GAME STATE
+// PERSISTENT STATS, 3 SAVE SLOTS, PGN LOG & GAME STATE
 // ============================================================================
 enum GameMode { MODE_AI = 0, MODE_2P = 1, MODE_TACTICS = 2, MODE_ENGINE = 3 };
 
@@ -1463,6 +1552,12 @@ struct StatsData {
 
 static StatsData gStats = {0x53544154, 0, 0, 0, 0, 0, 1000, 0, 0, 0};
 
+static const int MAX_LOG_MOVES = 240;
+static char gMoveLog[MAX_LOG_MOVES][12];
+static int gMoveLogN = 0;
+static bool gStartedFromFEN = false;
+static char gStartFEN[128] = "";
+
 struct Snapshot {
     Position pos;
     int moveNum;
@@ -1471,6 +1566,8 @@ struct Snapshot {
     char lastTxt[16];
     int evalWhite;
     int timeMs[2];
+    int repN;
+    int moveLogN;
 };
 
 static Position gPos;
@@ -1478,7 +1575,7 @@ static Snapshot gHist[120];
 static int gHistN = 0;
 
 static int gScreen = 0;      // 0=Menu, 1=Game, 2=Analysis, 3=Stats
-static int gMenuIdx = 0;
+static int gMenuIdx = 0;     // 0..10
 static int gMode = MODE_AI;
 static int gPlayModeSel = MODE_AI;
 static int gPlayerColor = 1;
@@ -1488,7 +1585,10 @@ static int gTimeIdx = 0;
 static int gThemeIdx = 0;
 static int gPuzzleIdx = 0;
 static bool gPuzzleSolvedFlag = false;
-static bool gHasSaveFile = false;
+
+static int gSaveSlot = 0; // 0..2 -> Slot 1..3
+static bool gSlotExists[3] = {false, false, false};
+static bool gHasFenFile = false;
 
 static int gPlayerElo = 1000;
 static int gLastEloDelta = 0;
@@ -1533,12 +1633,113 @@ static void refreshStatus();
 static void runHint(int depth = 5, int nodes = 75000);
 static void waitActionRelease();
 
+static void getSlotFilename(int slot, char* out, int sz) {
+    snprintf(out, sz, "chess_slot%d.tns", slot + 1);
+}
+
+static void refreshFileFlags() {
+    for (int i = 0; i < 3; ++i) {
+        char fn[32];
+        getSlotFilename(i, fn, sizeof(fn));
+        FILE* f = fopen(fn, "rb");
+        gSlotExists[i] = (f != nullptr);
+        if (f) fclose(f);
+    }
+    FILE* ff = fopen("chess_fen.txt.tns", "rb");
+    gHasFenFile = (ff != nullptr);
+    if (ff) fclose(ff);
+}
+
 static bool exportFENFile() {
     char fen[128];
     buildFEN(gPos, gMoveNum, fen, sizeof(fen));
     FILE* f = fopen("chess_fen.txt.tns", "wb");
     if (!f) return false;
     fprintf(f, "%s\n", fen);
+    fclose(f);
+    gHasFenFile = true;
+    return true;
+}
+
+static bool importFENFile() {
+    FILE* f = fopen("chess_fen.txt.tns", "rb");
+    if (!f) return false;
+    char buf[160];
+    if (!fgets(buf, sizeof(buf), f)) { fclose(f); return false; }
+    fclose(f);
+
+    Position tmp;
+    int fm = 1;
+    if (!loadFEN(tmp, buf, &fm)) return false;
+
+    gMode = MODE_ENGINE;
+    gPos = tmp;
+    gMoveNum = fm;
+    gStartedFromFEN = true;
+    buildFEN(gPos, gMoveNum, gStartFEN, sizeof(gStartFEN));
+    memset(tt, 0, sizeof(tt));
+    gViewFlip = 0;
+    gHistN = 0; gRepN = 0; gRepHashes[gRepN++] = gPos.hash;
+    gMoveLogN = 0;
+    gCurR = (gPos.side == 1) ? 6 : 1; gCurC = 4;
+    gSelSq = -1; gHasLast = false; strcpy(gLastTxt, "--");
+    gHasHint = false; gHintTxt[0] = 0; gHintTip[0] = 0; strcpy(gPVTxt, "--");
+    gEvalWhite = 0; gGameOver = false; gPromoOpen = false;
+    gEloUpdated = false; gLastEloDelta = 0;
+    gAccTag[0] = 0; gAccMoves = 0; gAccSum = 0;
+    gCntBest = gCntGood = gCntInacc = gCntBlunder = 0;
+    gScreen = 1;
+    refreshStatus();
+    return true;
+}
+
+static bool exportPGNFile() {
+    FILE* f = fopen("chess_game.pgn.tns", "wb");
+    if (!f) return false;
+
+    const char* res = "*";
+    if (gGameOver) {
+        if (gLegalN == 0 && gInCheck) res = (gPos.side == 1) ? "0-1" : "1-0";
+        else if (strstr(gStatus, "Time! Black")) res = "0-1";
+        else if (strstr(gStatus, "Time! White")) res = "1-0";
+        else if (strstr(gStatus, "You Win")) res = (gPlayerColor == 1) ? "1-0" : "0-1";
+        else res = "1/2-1/2";
+    }
+
+    char wName[24], bName[24];
+    if (gMode == MODE_AI) {
+        if (gPlayerColor == 1) {
+            strcpy(wName, "You");
+            snprintf(bName, sizeof(bName), "Bot %d", LEVELS[gLevelIdx].elo);
+        } else {
+            snprintf(wName, sizeof(wName), "Bot %d", LEVELS[gLevelIdx].elo);
+            strcpy(bName, "You");
+        }
+    } else if (gMode == MODE_2P) {
+        strcpy(wName, "White");
+        strcpy(bName, "Black");
+    } else {
+        strcpy(wName, "Analysis W");
+        strcpy(bName, "Analysis B");
+    }
+
+    fprintf(f, "[Event \"chess.com Nspire\"]\n");
+    fprintf(f, "[Site \"TI-Nspire CX II\"]\n");
+    fprintf(f, "[White \"%s\"]\n", wName);
+    fprintf(f, "[Black \"%s\"]\n", bName);
+    fprintf(f, "[Result \"%s\"]\n", res);
+    if (gStartedFromFEN && gStartFEN[0]) {
+        fprintf(f, "[SetUp \"1\"]\n");
+        fprintf(f, "[FEN \"%s\"]\n", gStartFEN);
+    }
+    fprintf(f, "\n");
+
+    for (int i = 0; i < gMoveLogN; ++i) {
+        if ((i & 1) == 0) fprintf(f, "%d. %s ", (i / 2) + 1, gMoveLog[i]);
+        else fprintf(f, "%s ", gMoveLog[i]);
+        if ((i % 10) == 9) fprintf(f, "\n");
+    }
+    fprintf(f, "%s\n", res);
     fclose(f);
     return true;
 }
@@ -1602,9 +1803,7 @@ static void loadPersistentData() {
         fclose(st);
     }
     if (gStats.peakElo < gPlayerElo) gStats.peakElo = gPlayerElo;
-
-    FILE* sf = fopen("chess_save.tns", "rb");
-    if (sf) { gHasSaveFile = true; fclose(sf); }
+    refreshFileFlags();
 }
 
 static void savePlayerElo() {
@@ -1621,13 +1820,19 @@ struct SaveFileData {
     Move lastMove;
     char lastTxt[16];
     int accMoves, accSum, cntBest, cntGood, cntInacc, cntBlunder;
+    bool startedFromFEN;
+    char startFEN[128];
+    int moveLogN;
+    char moveLog[MAX_LOG_MOVES][12];
 };
 
-static bool saveGameFile() {
-    FILE* f = fopen("chess_save.tns", "wb");
+static bool saveGameSlot(int slot) {
+    char fn[32];
+    getSlotFilename(slot, fn, sizeof(fn));
+    FILE* f = fopen(fn, "wb");
     if (!f) return false;
     SaveFileData d;
-    d.magic = 0x43485334;
+    d.magic = 0x43485335;
     d.pos = gPos; d.mode = gMode; d.playerColor = gPlayerColor;
     d.levelIdx = gLevelIdx; d.timeIdx = gTimeIdx; d.themeIdx = gThemeIdx;
     d.timeMs[0] = gTimeMs[0]; d.timeMs[1] = gTimeMs[1]; d.incMs = gIncMs;
@@ -1637,17 +1842,23 @@ static bool saveGameFile() {
     d.accMoves = gAccMoves; d.accSum = gAccSum;
     d.cntBest = gCntBest; d.cntGood = gCntGood;
     d.cntInacc = gCntInacc; d.cntBlunder = gCntBlunder;
+    d.startedFromFEN = gStartedFromFEN;
+    strcpy(d.startFEN, gStartFEN);
+    d.moveLogN = gMoveLogN;
+    memcpy(d.moveLog, gMoveLog, sizeof(gMoveLog));
     fwrite(&d, sizeof(d), 1, f);
     fclose(f);
-    gHasSaveFile = true;
+    gSlotExists[slot] = true;
     return true;
 }
 
-static bool loadGameFile() {
-    FILE* f = fopen("chess_save.tns", "rb");
+static bool loadGameSlot(int slot) {
+    char fn[32];
+    getSlotFilename(slot, fn, sizeof(fn));
+    FILE* f = fopen(fn, "rb");
     if (!f) return false;
     SaveFileData d;
-    bool ok = (fread(&d, sizeof(d), 1, f) == 1 && d.magic == 0x43485334);
+    bool ok = (fread(&d, sizeof(d), 1, f) == 1 && d.magic == 0x43485335);
     fclose(f);
     if (!ok) return false;
     gPos = d.pos; gMode = d.mode; gPlayerColor = d.playerColor;
@@ -1659,6 +1870,10 @@ static bool loadGameFile() {
     gAccMoves = d.accMoves; gAccSum = d.accSum;
     gCntBest = d.cntBest; gCntGood = d.cntGood;
     gCntInacc = d.cntInacc; gCntBlunder = d.cntBlunder;
+    gStartedFromFEN = d.startedFromFEN;
+    strcpy(gStartFEN, d.startFEN);
+    gMoveLogN = std::max(0, std::min(MAX_LOG_MOVES, d.moveLogN));
+    memcpy(gMoveLog, d.moveLog, sizeof(gMoveLog));
     gHistN = 0; gRepN = 0; gRepHashes[gRepN++] = gPos.hash;
     gSelSq = -1; gHasHint = false; gPromoOpen = false; gEloUpdated = false;
     gAccTag[0] = 0; gHintTxt[0] = 0; gHintTip[0] = 0; strcpy(gPVTxt, "--");
@@ -1753,10 +1968,13 @@ static void startPuzzle(int idx) {
     gPuzzleIdx = (idx + 12) % 12;
     gPuzzleSolvedFlag = false;
     loadFEN(gPos, PUZZLES[gPuzzleIdx].fen);
+    gStartedFromFEN = true;
+    strcpy(gStartFEN, PUZZLES[gPuzzleIdx].fen);
     memset(tt, 0, sizeof(tt));
     gPlayerColor = gPos.side;
     gViewFlip = 0;
     gHistN = 0; gRepN = 0; gRepHashes[gRepN++] = gPos.hash;
+    gMoveLogN = 0;
     gCurR = (gPlayerColor == 1) ? 6 : 1; gCurC = 4;
     gSelSq = -1; gHasLast = false; strcpy(gLastTxt, "--");
     gHasHint = false; gHintTxt[0] = 0; gHintTip[0] = 0; strcpy(gPVTxt, "--");
@@ -1783,6 +2001,8 @@ static void startNewGame(int targetMode) {
     memcpy(gPos.sq, INIT, 64);
     gPos.side = 1; gPos.castling = 15; gPos.epSq = -1; gPos.halfMove = 0;
     gPos.hash = computeHash(gPos);
+    gStartedFromFEN = false;
+    gStartFEN[0] = 0;
     memset(tt, 0, sizeof(tt));
 
     gTimeMs[0] = gTimeMs[1] = TIME_CTRLS[gTimeIdx].baseSec * 1000;
@@ -1790,6 +2010,7 @@ static void startNewGame(int targetMode) {
     gViewFlip = 0;
 
     gHistN = 0; gRepN = 0; gRepHashes[gRepN++] = gPos.hash;
+    gMoveLogN = 0;
     gCurR = (gPlayerColor == 1 || gMode != MODE_AI) ? 6 : 1;
     gCurC = 4;
     gSelSq = -1; gHasLast = false; strcpy(gLastTxt, "--");
@@ -1838,61 +2059,63 @@ static void renderMenu() {
     Theme& th = THEMES[gThemeIdx];
     fillRect(0, 0, SCR_W, SCR_H, COL_BG);
 
-    fillRoundRect(14, 6, 292, 28, 14, COL_CARD);
-    drawRoundRect(14, 6, 292, 28, 14, COL_BORDER);
+    fillRoundRect(14, 5, 292, 26, 13, COL_CARD);
+    drawRoundRect(14, 5, 292, 26, 13, COL_BORDER);
 
-    fillCircle(30, 20, 11, rgb(40, 38, 35));
-    drawCircleOutline(30, 20, 11, COL_GREEN);
-    drawPieceSprite(6, 20, 10, 20);
+    fillCircle(29, 18, 10, rgb(40, 38, 35));
+    drawCircleOutline(29, 18, 10, COL_GREEN);
+    drawPieceSprite(6, 19, 8, 20);
 
-    fillCircle(290, 20, 11, rgb(40, 38, 35));
-    drawCircleOutline(290, 20, 11, COL_GREEN);
-    drawPieceSprite(-2, 280, 10, 20);
+    fillCircle(291, 18, 10, rgb(40, 38, 35));
+    drawCircleOutline(291, 18, 10, COL_GREEN);
+    drawPieceSprite(-2, 281, 8, 20);
 
-    drawTextCentered(SCR_W / 2 - 26, 13, "chess.com", COL_GREEN, 2);
+    drawTextCentered(SCR_W / 2 - 26, 11, "chess.com", COL_GREEN, 2);
 
     char eloBuf[20];
     snprintf(eloBuf, sizeof(eloBuf), "%d Elo", gPlayerElo);
-    fillRoundRect(202, 12, 70, 16, 8, rgb(56, 48, 26));
-    drawRoundRect(202, 12, 70, 16, 8, rgb(224, 180, 56));
-    drawTextCentered(237, 17, eloBuf, rgb(255, 218, 92), 1);
+    fillRoundRect(202, 10, 70, 16, 8, rgb(56, 48, 26));
+    drawRoundRect(202, 10, 70, 16, 8, rgb(224, 180, 56));
+    drawTextCentered(237, 15, eloBuf, rgb(255, 218, 92), 1);
 
     const char* playLabels[3] = {"Play Bots", "Play 2-Player", "Play Puzzles"};
     const char* modeNames[3]  = {"Bots", "2-Player", "Puzzles"};
     const Level& lv = LEVELS[gLevelIdx];
-    char rowTxt[10][36];
+    char rowTxt[11][38];
     strcpy(rowTxt[0], playLabels[gPlayModeSel]);
     strcpy(rowTxt[1], "Analysis");
     strcpy(rowTxt[2], "Stats");
-    strcpy(rowTxt[3], gHasSaveFile ? "Resume Game" : "Resume (Empty)");
-    snprintf(rowTxt[4], 36, "Mode:  < %s >", modeNames[gPlayModeSel]);
-    snprintf(rowTxt[5], 36, "Side:  < %s >", (gPlayerColor == 1) ? "White" : "Black");
-    snprintf(rowTxt[6], 36, "Bot:  < %s %d >", lv.name, lv.elo);
-    snprintf(rowTxt[7], 36, "Clock:  < %s >", TIME_CTRLS[gTimeIdx].name);
-    snprintf(rowTxt[8], 36, "Board:  < %s >", th.name);
-    strcpy(rowTxt[9], "Quit");
+    snprintf(rowTxt[3], 38, "Resume: < Slot %d%s >", gSaveSlot + 1, gSlotExists[gSaveSlot] ? "" : " Empty");
+    strcpy(rowTxt[4], gHasFenFile ? "Load FEN (chess_fen.txt)" : "Load FEN (No File)");
+    snprintf(rowTxt[5], 38, "Mode:  < %s >", modeNames[gPlayModeSel]);
+    snprintf(rowTxt[6], 38, "Side:  < %s >", (gPlayerColor == 1) ? "White" : "Black");
+    snprintf(rowTxt[7], 38, "Bot:  < %s %d >", lv.name, lv.elo);
+    snprintf(rowTxt[8], 38, "Clock:  < %s >", TIME_CTRLS[gTimeIdx].name);
+    snprintf(rowTxt[9], 38, "Board:  < %s >", th.name);
+    strcpy(rowTxt[10], "Quit");
 
-    int bw = 248, bh = 16, bx = (SCR_W - bw) / 2, sy = 39, gap = 18;
-    for (int i = 0; i < 10; ++i) {
+    int bw = 250, bh = 15, bx = (SCR_W - bw) / 2, sy = 36, gap = 17;
+    for (int i = 0; i < 11; ++i) {
         int by = sy + i * gap;
         bool act = (gMenuIdx == i);
+        bool dim = (i == 3 && !gSlotExists[gSaveSlot]) || (i == 4 && !gHasFenFile);
         uint16_t bg = (i == 0) ? (act ? COL_GREEN_H : COL_GREEN)
                     : (i == 1) ? (act ? rgb(56, 146, 206) : rgb(38, 96, 138))
                     : (i == 2) ? (act ? rgb(138, 92, 202) : rgb(78, 52, 118))
-                    : (i == 3) ? (act ? rgb(82, 110, 142) : (gHasSaveFile ? rgb(52, 66, 86) : rgb(42, 40, 38)))
-                    : (i == 9) ? (act ? rgb(176, 62, 62)  : rgb(96, 40, 40))
+                    : (i == 3 || i == 4) ? (act ? rgb(82, 110, 142) : (dim ? rgb(42, 40, 38) : rgb(52, 66, 86)))
+                    : (i == 10)? (act ? rgb(176, 62, 62)  : rgb(96, 40, 40))
                     : (act ? rgb(66, 62, 58) : COL_CARD);
         uint16_t bd = act ? rgb(245, 245, 240) : COL_BORDER;
 
-        fillRoundRect(bx, by, bw, bh, 8, bg);
-        drawRoundRect(bx, by, bw, bh, 8, bd);
-        if (act) fillCircle(bx + 10, by + bh / 2, 3, rgb(255, 255, 255));
+        fillRoundRect(bx, by, bw, bh, 7, bg);
+        drawRoundRect(bx, by, bw, bh, 7, bd);
+        if (act) fillCircle(bx + 9, by + bh / 2, 2, rgb(255, 255, 255));
 
-        uint16_t tc = (i == 3 && !gHasSaveFile) ? rgb(120, 116, 112) : rgb(250, 250, 248);
-        drawTextCentered(SCR_W / 2, by + 5, rowTxt[i], tc, 1);
+        uint16_t tc = dim ? rgb(120, 116, 112) : rgb(250, 250, 248);
+        drawTextCentered(SCR_W / 2, by + 4, rowTxt[i], tc, 1);
     }
 
-    drawTextCentered(SCR_W / 2, SCR_H - 12, "Arrows: Navigate   |   Enter: Select", rgb(146, 142, 136), 1);
+    drawTextCentered(SCR_W / 2, SCR_H - 11, "Arrows: Navigate   |   Enter: Select", rgb(146, 142, 136), 1);
     lcd_blit(fb, SCR_320x240_565);
 }
 
@@ -2069,7 +2292,9 @@ static void renderGame(int hideSq, bool blitNow) {
 
     char evStr[12];
     formatEval(gEvalWhite, evStr, sizeof(evStr));
-    snprintf(buf, sizeof(buf), "Ev %s", evStr);
+    int matDiff = getMaterialDiffWhite(gPos);
+    if (matDiff != 0) snprintf(buf, sizeof(buf), "%s (%+d)", evStr, matDiff);
+    else snprintf(buf, sizeof(buf), "Ev %s", evStr);
     drawText(sx + 2, yOff, buf, rgb(92, 202, 248), 1);
     snprintf(buf, sizeof(buf), "#%d %s", gMoveNum, gLastTxt);
     drawText(sx + 2, yOff + 10, buf, rgb(222, 218, 212), 1);
@@ -2087,10 +2312,11 @@ static void renderGame(int hideSq, bool blitNow) {
     drawText(sx + 3, 114, "A: Analyze", rgb(92, 202, 248),  1);
     drawText(sx + 3, 127, "H: Hint",    rgb(255, 204, 0),   1);
     drawText(sx + 3, 140, "U: Undo",    rgb(166, 212, 255), 1);
-    drawText(sx + 3, 153, "S: Save",    COL_GREEN_H,        1);
+    snprintf(buf, sizeof(buf), "S: Save S%d", gSaveSlot + 1);
+    drawText(sx + 3, 153, buf,          COL_GREEN_H,        1);
     drawText(sx + 3, 166, "E: FEN",     rgb(222, 188, 255), 1);
-    drawText(sx + 3, 179, "F: Flip",    rgb(176, 172, 166), 1);
-    drawText(sx + 3, 192, "R: Reset",   rgb(176, 172, 166), 1);
+    drawText(sx + 3, 179, "P: PGN",     rgb(222, 188, 255), 1);
+    drawText(sx + 3, 192, "F: Flip",    rgb(176, 172, 166), 1);
     drawText(sx + 3, 205, "M: Menu",    rgb(176, 172, 166), 1);
 
     if (blitNow) lcd_blit(fb, SCR_320x240_565);
@@ -2139,7 +2365,7 @@ static void renderAnalysis(bool searching) {
 
     drawTextCentered(SCR_W / 2, 214,
                      searching ? "Returning to board when complete..."
-                               : "Ent: Deep (4s) | B: Best | E: FEN | Esc: Back",
+                               : "Ent: Deep | B: Best | E: FEN | P: PGN | Esc: Back",
                      rgb(146, 142, 136), 1);
     lcd_blit(fb, SCR_320x240_565);
 }
@@ -2188,6 +2414,8 @@ static void saveSnap() {
     sn.lastMove = gLastMove; strcpy(sn.lastTxt, gLastTxt);
     sn.evalWhite = gEvalWhite;
     sn.timeMs[0] = gTimeMs[0]; sn.timeMs[1] = gTimeMs[1];
+    sn.repN = gRepN;
+    sn.moveLogN = gMoveLogN;
 }
 
 static void undoTurn() {
@@ -2197,8 +2425,8 @@ static void undoTurn() {
     gLastMove = sn.lastMove; strcpy(gLastTxt, sn.lastTxt);
     gEvalWhite = sn.evalWhite;
     gTimeMs[0] = sn.timeMs[0]; gTimeMs[1] = sn.timeMs[1];
-    int step = (gMode == MODE_AI) ? 2 : 1;
-    gRepN = std::max(1, gRepN - step);
+    gRepN = std::max(1, sn.repN);
+    gMoveLogN = std::max(0, sn.moveLogN);
     gSelSq = -1; gHasHint = false; gPromoOpen = false; gAccTag[0] = 0;
     refreshStatus();
     if (gMode == MODE_ENGINE && !gGameOver) runHint(5, 65000);
@@ -2256,6 +2484,7 @@ static void runAITurn() {
             gTimeMs[aiIdx] += gIncMs;
         }
 
+        if (gMoveLogN < MAX_LOG_MOVES) formatSAN(gPos, aiMove, gMoveLog[gMoveLogN++], 12);
         formatMove(gPos, aiMove, gLastTxt);
         int movingPiece = gPos.sq[aiMove.from];
         animateMove(aiMove.from, aiMove.to, movingPiece);
@@ -2312,6 +2541,7 @@ static void commitPlayerMove(const Move& m) {
     }
 
     saveSnap();
+    if (gMoveLogN < MAX_LOG_MOVES) formatSAN(gPos, m, gMoveLog[gMoveLogN++], 12);
     formatMove(gPos, m, gLastTxt);
     int movingPiece = gPos.sq[m.from];
     animateMove(m.from, m.to, movingPiece);
@@ -2427,15 +2657,16 @@ int main() {
 
         if (gScreen == 0) {
             if (dirFire) {
-                if (curDir == 1) gMenuIdx = (gMenuIdx + 9) % 10;
-                else if (curDir == 2) gMenuIdx = (gMenuIdx + 1) % 10;
+                if (curDir == 1) gMenuIdx = (gMenuIdx + 10) % 11;
+                else if (curDir == 2) gMenuIdx = (gMenuIdx + 1) % 11;
                 else {
                     int step = (curDir == 4) ? 1 : -1;
-                    if (gMenuIdx == 4) gPlayModeSel = (gPlayModeSel + 3 + step) % 3;
-                    else if (gMenuIdx == 5) gPlayerColor = -gPlayerColor;
-                    else if (gMenuIdx == 6) gLevelIdx = (gLevelIdx + 7 + step) % 7;
-                    else if (gMenuIdx == 7) gTimeIdx = (gTimeIdx + 5 + step) % 5;
-                    else if (gMenuIdx == 8) gThemeIdx = (gThemeIdx + 3 + step) % 3;
+                    if (gMenuIdx == 3) gSaveSlot = (gSaveSlot + 3 + step) % 3;
+                    else if (gMenuIdx == 5) gPlayModeSel = (gPlayModeSel + 3 + step) % 3;
+                    else if (gMenuIdx == 6) gPlayerColor = -gPlayerColor;
+                    else if (gMenuIdx == 7) gLevelIdx = (gLevelIdx + 7 + step) % 7;
+                    else if (gMenuIdx == 8) gTimeIdx = (gTimeIdx + 5 + step) % 5;
+                    else if (gMenuIdx == 9) gThemeIdx = (gThemeIdx + 3 + step) % 3;
                 }
                 renderMenu();
             } else if (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_CLICK)) {
@@ -2448,14 +2679,16 @@ int main() {
                     runHint(5, 65000);
                 } else if (gMenuIdx == 2) {
                     gScreen = 3; renderStats();
-                } else if (gMenuIdx == 3 && gHasSaveFile) {
-                    if (loadGameFile()) renderGame();
-                } else if (gMenuIdx == 4) { gPlayModeSel = (gPlayModeSel + 1) % 3; renderMenu(); }
-                else if (gMenuIdx == 5) { gPlayerColor = -gPlayerColor; renderMenu(); }
-                else if (gMenuIdx == 6) { gLevelIdx = (gLevelIdx + 1) % 7; renderMenu(); }
-                else if (gMenuIdx == 7) { gTimeIdx = (gTimeIdx + 1) % 5; renderMenu(); }
-                else if (gMenuIdx == 8) { gThemeIdx = (gThemeIdx + 1) % 3; renderMenu(); }
-                else if (gMenuIdx == 9) { running = false; }
+                } else if (gMenuIdx == 3 && gSlotExists[gSaveSlot]) {
+                    if (loadGameSlot(gSaveSlot)) renderGame();
+                } else if (gMenuIdx == 4 && gHasFenFile) {
+                    if (importFENFile()) { renderGame(); runHint(5, 65000); }
+                } else if (gMenuIdx == 5) { gPlayModeSel = (gPlayModeSel + 1) % 3; renderMenu(); }
+                else if (gMenuIdx == 6) { gPlayerColor = -gPlayerColor; renderMenu(); }
+                else if (gMenuIdx == 7) { gLevelIdx = (gLevelIdx + 1) % 7; renderMenu(); }
+                else if (gMenuIdx == 8) { gTimeIdx = (gTimeIdx + 1) % 5; renderMenu(); }
+                else if (gMenuIdx == 9) { gThemeIdx = (gThemeIdx + 1) % 3; renderMenu(); }
+                else if (gMenuIdx == 10) { running = false; }
             } else if (isKeyPressed(KEY_NSPIRE_ESC)) {
                 waitActionRelease(); running = false;
             }
@@ -2483,6 +2716,9 @@ int main() {
             } else if (isKeyPressed(KEY_NSPIRE_E)) {
                 waitActionRelease();
                 if (exportFENFile()) { strcpy(gAccTag, "FEN Saved"); gAccCol = COL_GREEN_H; gScreen = 1; renderGame(); }
+            } else if (isKeyPressed(KEY_NSPIRE_P)) {
+                waitActionRelease();
+                if (exportPGNFile()) { strcpy(gAccTag, "PGN Saved"); gAccCol = COL_GREEN_H; gScreen = 1; renderGame(); }
             }
         } else {
             if (gPromoOpen) {
@@ -2529,10 +2765,17 @@ int main() {
                 else if (isKeyPressed(KEY_NSPIRE_A)) { waitActionRelease(); gScreen = 2; renderAnalysis(false); }
                 else if (isKeyPressed(KEY_NSPIRE_S)) {
                     waitActionRelease();
-                    if (saveGameFile()) { strcpy(gAccTag, "Saved!"); gAccCol = COL_GREEN_H; renderGame(); }
+                    if (saveGameSlot(gSaveSlot)) {
+                        snprintf(gAccTag, sizeof(gAccTag), "Saved S%d", gSaveSlot + 1);
+                        gAccCol = COL_GREEN_H;
+                        renderGame();
+                    }
                 } else if (isKeyPressed(KEY_NSPIRE_E)) {
                     waitActionRelease();
                     if (exportFENFile()) { strcpy(gAccTag, "FEN Saved"); gAccCol = COL_GREEN_H; renderGame(); }
+                } else if (isKeyPressed(KEY_NSPIRE_P)) {
+                    waitActionRelease();
+                    if (exportPGNFile()) { strcpy(gAccTag, "PGN Saved"); gAccCol = COL_GREEN_H; renderGame(); }
                 } else if (isKeyPressed(KEY_NSPIRE_F)) { gViewFlip ^= 1; renderGame(); waitActionRelease(); }
                 else if (isKeyPressed(KEY_NSPIRE_T)) { gThemeIdx = (gThemeIdx + 1) % 3; renderGame(); waitActionRelease(); }
                 else if (isKeyPressed(KEY_NSPIRE_N) && gMode == MODE_TACTICS) { waitActionRelease(); startPuzzle(gPuzzleIdx + 1); renderGame(); }
@@ -2541,7 +2784,7 @@ int main() {
                     if (gMode == MODE_AI && gPlayerColor == -1) runAITurn();
                     else if (gMode == MODE_ENGINE) runHint(5, 65000);
                 } else if (isKeyPressed(KEY_NSPIRE_M)) {
-                    waitActionRelease(); saveStats(); gScreen = 0; renderMenu();
+                    waitActionRelease(); saveStats(); refreshFileFlags(); gScreen = 0; renderMenu();
                 }
             }
         }
