@@ -1,5 +1,5 @@
 GXX      = nspire-g++
-LD       = nspire-ld
+LD       = nspire-g++
 GENZEHN  = genzehn
 
 CXXFLAGS = -Wall -Wextra -marm -O3 -std=c++11 -fno-exceptions -fno-rtti
