@@ -1349,7 +1349,7 @@ static void buildTacticalTip(Position pos, const Move& m, int evalWhite, char* o
 }
 
 // ============================================================================
-// 12 VERIFIED TACTICS / PUZZLES
+// 12 VERIFIED TACTICS / PUZZLES & FEN IMPORT / EXPORT
 // ============================================================================
 struct Puzzle {
     const char* name;
@@ -1403,6 +1403,48 @@ static bool loadFEN(Position& pos, const char* fen) {
     }
     pos.hash = computeHash(pos);
     return true;
+}
+
+static void buildFEN(const Position& pos, int fullMove, char* out, int sz) {
+    static const char W_CHR[7] = {' ', 'P', 'N', 'B', 'R', 'Q', 'K'};
+    static const char B_CHR[7] = {' ', 'p', 'n', 'b', 'r', 'q', 'k'};
+    char board[80];
+    int idx = 0;
+
+    for (int r = 0; r < 8; ++r) {
+        int empty = 0;
+        for (int c = 0; c < 8; ++c) {
+            int p = pos.sq[(r << 3) | c];
+            if (p == 0) {
+                empty++;
+            } else {
+                if (empty > 0) { board[idx++] = (char)('0' + empty); empty = 0; }
+                board[idx++] = (p > 0) ? W_CHR[p] : B_CHR[-p];
+            }
+        }
+        if (empty > 0) board[idx++] = (char)('0' + empty);
+        if (r < 7) board[idx++] = '/';
+    }
+    board[idx] = 0;
+
+    char cast[5];
+    int ci = 0;
+    if (pos.castling & 1) cast[ci++] = 'K';
+    if (pos.castling & 2) cast[ci++] = 'Q';
+    if (pos.castling & 4) cast[ci++] = 'k';
+    if (pos.castling & 8) cast[ci++] = 'q';
+    if (ci == 0) cast[ci++] = '-';
+    cast[ci] = 0;
+
+    char ep[3] = "-";
+    if (pos.epSq >= 0 && pos.epSq < 64) {
+        ep[0] = (char)('a' + (pos.epSq & 7));
+        ep[1] = (char)('8' - (pos.epSq >> 3));
+        ep[2] = 0;
+    }
+
+    snprintf(out, sz, "%s %c %s %s %d %d",
+             board, (pos.side == 1) ? 'w' : 'b', cast, ep, (int)pos.halfMove, fullMove);
 }
 
 // ============================================================================
@@ -1490,6 +1532,16 @@ static void renderStats();
 static void refreshStatus();
 static void runHint(int depth = 5, int nodes = 75000);
 static void waitActionRelease();
+
+static bool exportFENFile() {
+    char fen[128];
+    buildFEN(gPos, gMoveNum, fen, sizeof(fen));
+    FILE* f = fopen("chess_fen.txt.tns", "wb");
+    if (!f) return false;
+    fprintf(f, "%s\n", fen);
+    fclose(f);
+    return true;
+}
 
 static inline bool isBoardFlipped() {
     if (gMode != MODE_AI) return gViewFlip != 0;
@@ -2036,8 +2088,8 @@ static void renderGame(int hideSq, bool blitNow) {
     drawText(sx + 3, 127, "H: Hint",    rgb(255, 204, 0),   1);
     drawText(sx + 3, 140, "U: Undo",    rgb(166, 212, 255), 1);
     drawText(sx + 3, 153, "S: Save",    COL_GREEN_H,        1);
-    drawText(sx + 3, 166, "F: Flip",    rgb(176, 172, 166), 1);
-    drawText(sx + 3, 179, "T: Theme",   rgb(176, 172, 166), 1);
+    drawText(sx + 3, 166, "E: FEN",     rgb(222, 188, 255), 1);
+    drawText(sx + 3, 179, "F: Flip",    rgb(176, 172, 166), 1);
     drawText(sx + 3, 192, "R: Reset",   rgb(176, 172, 166), 1);
     drawText(sx + 3, 205, "M: Menu",    rgb(176, 172, 166), 1);
 
@@ -2087,7 +2139,7 @@ static void renderAnalysis(bool searching) {
 
     drawTextCentered(SCR_W / 2, 214,
                      searching ? "Returning to board when complete..."
-                               : "Enter: Deep Search (4s)  |  B: Play Best  |  Esc: Board",
+                               : "Ent: Deep (4s) | B: Best | E: FEN | Esc: Back",
                      rgb(146, 142, 136), 1);
     lcd_blit(fb, SCR_320x240_565);
 }
@@ -2115,7 +2167,6 @@ static void runDeepAnalysisAndReturn() {
     renderAnalysis(true);
     Move hm;
     int evW = gEvalWhite;
-    // Fast 4-second / 300k-node cap so it never hangs
     if (findBestMove(gPos, 10, 300000, true, 0, hm, evW, onDeepSearchDepth, 4)) {
         gHintMove = hm;
         gHasHint = true;
@@ -2429,6 +2480,9 @@ int main() {
                     gScreen = 1;
                     commitPlayerMove(gHintMove);
                 }
+            } else if (isKeyPressed(KEY_NSPIRE_E)) {
+                waitActionRelease();
+                if (exportFENFile()) { strcpy(gAccTag, "FEN Saved"); gAccCol = COL_GREEN_H; gScreen = 1; renderGame(); }
             }
         } else {
             if (gPromoOpen) {
@@ -2476,6 +2530,9 @@ int main() {
                 else if (isKeyPressed(KEY_NSPIRE_S)) {
                     waitActionRelease();
                     if (saveGameFile()) { strcpy(gAccTag, "Saved!"); gAccCol = COL_GREEN_H; renderGame(); }
+                } else if (isKeyPressed(KEY_NSPIRE_E)) {
+                    waitActionRelease();
+                    if (exportFENFile()) { strcpy(gAccTag, "FEN Saved"); gAccCol = COL_GREEN_H; renderGame(); }
                 } else if (isKeyPressed(KEY_NSPIRE_F)) { gViewFlip ^= 1; renderGame(); waitActionRelease(); }
                 else if (isKeyPressed(KEY_NSPIRE_T)) { gThemeIdx = (gThemeIdx + 1) % 3; renderGame(); waitActionRelease(); }
                 else if (isKeyPressed(KEY_NSPIRE_N) && gMode == MODE_TACTICS) { waitActionRelease(); startPuzzle(gPuzzleIdx + 1); renderGame(); }
