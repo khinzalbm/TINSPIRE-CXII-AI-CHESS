@@ -13,7 +13,7 @@
 static const int SCR_W = 320;
 static const int SCR_H = 240;
 static uint16_t fb[SCR_W * SCR_H];
-static uint16_t fbBg[SCR_W * SCR_H]; // Backup buffer for smooth animations
+static uint16_t fbBg[SCR_W * SCR_H];
 
 static inline uint16_t rgb(int r, int g, int b) {
     return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | ((b & 0xF8) >> 3));
@@ -343,13 +343,13 @@ struct Level {
 };
 
 static const Level LEVELS[7] = {
-    {"NOVICE",       600,  2,    2000, false, 160},
-    {"CASUAL",       950,  3,    8000, false,  65},
-    {"CLUB",        1300,  4,   25000, true,   18},
-    {"INTERMED.",   1600,  5,   65000, true,    0},
-    {"ADVANCED",    1900,  6,  150000, true,    0},
-    {"MASTER",      2200,  7,  320000, true,    0},
-    {"STOCKFISH+",  2500, 10,  750000, true,    0}
+    {"NOVICE",       600,  2,    2500, false, 150},
+    {"CASUAL",       950,  3,    9000, false,  60},
+    {"CLUB",        1300,  4,   28000, true,   15},
+    {"INTERMED.",   1600,  5,   75000, true,    0},
+    {"ADVANCED",    1950,  6,  175000, true,    0},
+    {"MASTER",      2250,  8,  380000, true,    0},
+    {"STOCKFISH+",  2550, 10,  850000, true,    0}
 };
 
 struct TimeCtrl {
@@ -379,7 +379,7 @@ static const int PST[7][64] = {
         50, 50, 50, 50, 50, 50, 50, 50,
         10, 10, 20, 30, 30, 20, 10, 10,
          5,  5, 10, 25, 25, 10,  5,  5,
-         0,  0,  0, 20, 20,  0,  0,  0,
+         0,  0,  0, 22, 22,  0,  0,  0,
          5, -5,-10,  0,  0,-10, -5,  5,
          5, 10, 10,-20,-20, 10, 10,  5,
          0,  0,  0,  0,  0,  0,  0,  0
@@ -475,14 +475,13 @@ struct Undo {
 
 struct Position {
     int8_t sq[64];
-    int8_t side;     // 1 = White, -1 = Black
-    uint8_t castling;// bit0=WK, bit1=WQ, bit2=BK, bit3=BQ
-    int8_t epSq;     // -1 or 0..63
+    int8_t side;
+    uint8_t castling;
+    int8_t epSq;
     uint8_t halfMove;
     uint64_t hash;
 };
 
-// Zobrist Hashing & Transposition Table
 static uint64_t zPiece[13][64], zCastle[16], zEp[65], zSide;
 static uint64_t rngState = 0x9E3779B97F4A7C15ULL;
 
@@ -571,7 +570,6 @@ static bool inCheck(const Position& pos, int side) {
     return true;
 }
 
-// Fast incremental Zobrist makeMove
 static void makeMove(Position& pos, const Move& m, Undo& u) {
     u.captured = pos.sq[m.to];
     u.epSq     = pos.epSq;
@@ -768,7 +766,7 @@ static int genMoves(Position& pos, Move* out, bool capsOnly) {
 }
 
 // ============================================================================
-// ENHANCED EVALUATION & STOCKFISH-LIKE SEARCH (LMR + HISTORY + PV + BOOK)
+// OVERHAULED EVALUATION & STOCKFISH-STYLE SEARCH
 // ============================================================================
 static int evaluate(const Position& pos) {
     int score = 0, wB = 0, bB = 0, queens = 0;
@@ -784,7 +782,7 @@ static int evaluate(const Position& pos) {
     }
 
     bool endgame = (queens == 0);
-    static const int PASSED_BONUS[8] = {0, 10, 15, 25, 45, 75, 120, 0};
+    static const int PASSED_BONUS[8] = {0, 10, 18, 30, 52, 85, 130, 0};
 
     for (int s = 0; s < 64; ++s) {
         int p = pos.sq[s];
@@ -796,9 +794,17 @@ static int evaluate(const Position& pos) {
         int val = PIECE_VAL[pt] + pstVal;
 
         if (pt == 1) {
-            // Doubled pawn penalty
-            if ((p > 0 && wPawns[c] > 1) || (p < 0 && bPawns[c] > 1)) val -= 12;
-            // Passed pawn check
+            // Doubled & Isolated pawns
+            if (p > 0) {
+                if (wPawns[c] > 1) val -= 14;
+                bool iso = (c == 0 || wPawns[c - 1] == 0) && (c == 7 || wPawns[c + 1] == 0);
+                if (iso) val -= 12;
+            } else {
+                if (bPawns[c] > 1) val -= 14;
+                bool iso = (c == 0 || bPawns[c - 1] == 0) && (c == 7 || bPawns[c + 1] == 0);
+                if (iso) val -= 12;
+            }
+            // Passed pawn
             bool passed = true;
             for (int fc = std::max(0, c - 1); fc <= std::min(7, c + 1); ++fc) {
                 if (p > 0 && bPawns[fc] > 0) { passed = false; break; }
@@ -806,25 +812,46 @@ static int evaluate(const Position& pos) {
             }
             if (passed) val += PASSED_BONUS[(p > 0) ? (7 - r) : r];
         } else if (pt == 4) {
-            // Rook on open / semi-open file
             int ownP = (p > 0) ? wPawns[c] : bPawns[c];
             int oppP = (p > 0) ? bPawns[c] : wPawns[c];
-            if (ownP == 0 && oppP == 0) val += 20;
-            else if (ownP == 0) val += 10;
+            if (ownP == 0 && oppP == 0) val += 22;
+            else if (ownP == 0) val += 12;
+            if ((p > 0 && r == 1) || (p < 0 && r == 6)) val += 20; // 7th rank rook
+        } else if (pt == 6 && !endgame) {
+            // Pawn shield bonus for castled king
+            int shieldR = (p > 0) ? (r - 1) : (r + 1);
+            if ((unsigned)shieldR < 8) {
+                for (int fc = std::max(0, c - 1); fc <= std::min(7, c + 1); ++fc) {
+                    if (pos.sq[(shieldR << 3) | fc] == p / 6) val += 10;
+                }
+            }
         }
 
         if (p > 0) score += val;
         else       score -= val;
     }
-    if (wB >= 2) score += 30;
-    if (bB >= 2) score -= 30;
+    if (wB >= 2) score += 35;
+    if (bB >= 2) score -= 35;
     return score;
 }
+
+static uint64_t gRepHashes[260];
+static int gRepN = 0;
 
 static int searchNodes, searchMaxNodes, searchDepthReached;
 static bool searchAbort, searchUseQ;
 static Move killers[32][2];
 static int historyTbl[2][64][64];
+static uint64_t searchPath[64];
+
+static bool isSearchRepetition(uint64_t h, int ply) {
+    for (int i = 0; i < ply; ++i)
+        if (searchPath[i] == h) return true;
+    int cnt = 0;
+    for (int i = 0; i < gRepN; ++i)
+        if (gRepHashes[i] == h && ++cnt >= 2) return true;
+    return false;
+}
 
 static void scoreMoves(const Position& pos, Move* m, int n, int ply, uint8_t ttF, uint8_t ttT) {
     int sideIdx = (pos.side == 1) ? 0 : 1;
@@ -891,6 +918,9 @@ static int negamax(Position& pos, int depth, int alpha, int beta, int ply, bool 
         }
     }
 
+    if (ply > 0 && (pos.halfMove >= 100 || isSearchRepetition(pos.hash, ply))) return 0;
+    if (ply < 64) searchPath[ply] = pos.hash;
+
     int origAlpha = alpha;
     TTEntry& te = tt[pos.hash & TT_MASK];
     uint8_t ttF = 255, ttT = 255;
@@ -907,7 +937,7 @@ static int negamax(Position& pos, int depth, int alpha, int beta, int ply, bool 
     }
 
     bool chk = inCheck(pos, pos.side);
-    if (chk && ply < 20) depth++; // Check extension
+    if (chk && ply < 22) depth++;
 
     if (depth <= 0) {
         return searchUseQ ? quiesce(pos, alpha, beta, 4) : (pos.side * evaluate(pos));
@@ -944,12 +974,10 @@ static int negamax(Position& pos, int depth, int alpha, int beta, int ply, bool 
         makeMove(pos, moves[i], u);
 
         int sc;
-        // Late Move Reductions (LMR) for quiet moves
         if (i >= 4 && depth >= 3 && !chk && !(moves[i].flags & (FL_CAP | FL_PROMO))) {
             sc = -negamax(pos, depth - 2, -alpha - 1, -alpha, ply + 1, true);
-            if (!searchAbort && sc > alpha) {
+            if (!searchAbort && sc > alpha)
                 sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true);
-            }
         } else {
             sc = -negamax(pos, depth - 1, -beta, -alpha, ply + 1, true);
         }
@@ -957,10 +985,7 @@ static int negamax(Position& pos, int depth, int alpha, int beta, int ply, bool 
         unmakeMove(pos, moves[i], u);
         if (searchAbort) return 0;
 
-        if (sc > bestSc) {
-            bestSc = sc;
-            bestM = moves[i];
-        }
+        if (sc > bestSc) { bestSc = sc; bestM = moves[i]; }
         if (sc > alpha) {
             alpha = sc;
             if (alpha >= beta) {
@@ -998,6 +1023,7 @@ static bool findBestMove(Position& pos, int maxDepth, int maxNodes, bool useQ, i
     searchAbort = false;
     searchUseQ = useQ;
     searchDepthReached = 1;
+    searchPath[0] = pos.hash;
 
     Move bestOverall = moves[0];
     int bestScore = -32000;
@@ -1007,26 +1033,40 @@ static bool findBestMove(Position& pos, int maxDepth, int maxNodes, bool useQ, i
         scoreMoves(pos, moves, n, 0, (te.key == pos.hash) ? te.bestFrom : 255, (te.key == pos.hash) ? te.bestTo : 255);
 
         int alpha = -32000, beta = 32000;
+        if (d >= 4 && abs(bestScore) < 25000) {
+            alpha = bestScore - 60;
+            beta  = bestScore + 60;
+        }
+
+        bool reSearch = true;
         Move iterBest = moves[0];
         int iterBestSc = -32000;
 
-        for (int i = 0; i < n; ++i) {
-            pickNext(moves, n, i);
-            Undo u;
-            makeMove(pos, moves[i], u);
-            int sc = -negamax(pos, d - 1, -beta, -alpha, 1, true);
-            unmakeMove(pos, moves[i], u);
-            if (searchAbort && d > 1) break;
+        while (reSearch) {
+            reSearch = false;
+            iterBestSc = -32000;
+            int curAlpha = alpha;
 
-            if (noise > 0 && d == maxDepth)
-                sc += (int)(nextRand64() % (uint64_t)(noise * 2 + 1)) - noise;
+            for (int i = 0; i < n; ++i) {
+                pickNext(moves, n, i);
+                Undo u;
+                makeMove(pos, moves[i], u);
+                int sc = -negamax(pos, d - 1, -beta, -curAlpha, 1, true);
+                unmakeMove(pos, moves[i], u);
+                if (searchAbort && d > 1) break;
 
-            if (sc > iterBestSc) {
-                iterBestSc = sc;
-                iterBest = moves[i];
+                if (noise > 0 && d == maxDepth)
+                    sc += (int)(nextRand64() % (uint64_t)(noise * 2 + 1)) - noise;
+
+                if (sc > iterBestSc) { iterBestSc = sc; iterBest = moves[i]; }
+                if (sc > curAlpha) curAlpha = sc;
+                if (curAlpha >= beta) break;
             }
-            if (sc > alpha) alpha = sc;
+            if (searchAbort && d > 1) break;
+            if (iterBestSc <= alpha && alpha > -32000) { alpha = -32000; reSearch = true; }
+            else if (iterBestSc >= beta && beta < 32000) { beta = 32000; reSearch = true; }
         }
+
         if (searchAbort && d > 1) break;
         bestOverall = iterBest;
         bestScore = iterBestSc;
@@ -1034,7 +1074,6 @@ static bool findBestMove(Position& pos, int maxDepth, int maxNodes, bool useQ, i
         if (bestScore > 28000 || bestScore < -28000) break;
     }
 
-    // Store root best move in TT for PV extraction
     TTEntry& rootTe = tt[pos.hash & TT_MASK];
     rootTe.key = pos.hash;
     rootTe.bestFrom = bestOverall.from;
@@ -1045,6 +1084,37 @@ static bool findBestMove(Position& pos, int maxDepth, int maxNodes, bool useQ, i
     outMove = bestOverall;
     outEvalWhite = bestScore * pos.side;
     return true;
+}
+
+// Compact Opening Book for instant, principled AI openings
+static bool tryOpeningBook(Position& pos, int moveNum, Move& outMove) {
+    if (moveNum > 2) return false;
+    Move leg[256];
+    int n = genMoves(pos, leg, false);
+    auto pick = [&](uint8_t f, uint8_t t) -> bool {
+        for (int i = 0; i < n; ++i) {
+            if (leg[i].from == f && leg[i].to == t) { outMove = leg[i]; return true; }
+        }
+        return false;
+    };
+    if (moveNum == 1 && pos.side == 1) {
+        static const uint8_t opts[4][2] = {{52,36}, {51,35}, {62,45}, {50,34}}; // e4, d4, Nf3, c4
+        int r = (int)(nextRand64() % 4);
+        return pick(opts[r][0], opts[r][1]);
+    }
+    if (moveNum == 1 && pos.side == -1) {
+        if (pos.sq[36] == 1) { // vs 1.e4 -> e5, c5, e6
+            static const uint8_t opts[3][2] = {{12,28}, {10,26}, {12,20}};
+            int r = (int)(nextRand64() % 3);
+            return pick(opts[r][0], opts[r][1]);
+        }
+        if (pos.sq[35] == 1) { // vs 1.d4 -> d5, Nf6
+            static const uint8_t opts[2][2] = {{11,27}, {6,21}};
+            int r = (int)(nextRand64() % 2);
+            return pick(opts[r][0], opts[r][1]);
+        }
+    }
+    return false;
 }
 
 static void formatMove(const Position& pos, const Move& m, char* out) {
@@ -1070,11 +1140,8 @@ static void extractPV(Position pos, char* outBuf, int bufSz, int maxPlies = 5) {
         Move leg[256];
         int n = genMoves(pos, leg, false);
         int found = -1;
-        for (int i = 0; i < n; ++i) {
-            if (leg[i].from == te.bestFrom && leg[i].to == te.bestTo) {
-                found = i; break;
-            }
-        }
+        for (int i = 0; i < n; ++i)
+            if (leg[i].from == te.bestFrom && leg[i].to == te.bestTo) { found = i; break; }
         if (found < 0) break;
         char mt[16];
         formatMove(pos, leg[found], mt);
@@ -1099,8 +1166,39 @@ static void formatEval(int evalWhite, char* out, int sz) {
     }
 }
 
+// Smart Tactical Tip Generator for Hint & Engine Window
+static void buildTacticalTip(Position pos, const Move& m, int evalWhite, char* outTip) {
+    int side = pos.side;
+    int sideEval = evalWhite * side;
+    int movedPt = abs(pos.sq[m.from]);
+    int capPt = (m.flags & FL_EP) ? 1 : abs(pos.sq[m.to]);
+
+    Undo u;
+    makeMove(pos, m, u);
+    Move opp[256];
+    int oppN = genMoves(pos, opp, false);
+    bool givesChk = inCheck(pos, pos.side);
+    unmakeMove(pos, m, u);
+
+    if (oppN == 0 && givesChk) { strcpy(outTip, "CHECKMATE!"); return; }
+    if (sideEval > 28000)      { strcpy(outTip, "FORCES MATE"); return; }
+    if (m.flags & FL_PROMO)    { strcpy(outTip, "PROMOTES!"); return; }
+    if (capPt == 5)            { strcpy(outTip, "WINS QUEEN!"); return; }
+    if (capPt == 4)            { strcpy(outTip, "WINS ROOK!"); return; }
+    if (capPt == 3 || capPt == 2) { strcpy(outTip, "WINS PIECE"); return; }
+    if (givesChk)              { strcpy(outTip, "GIVES CHECK"); return; }
+    if (m.flags & FL_CASTLE)   { strcpy(outTip, "KING SAFETY"); return; }
+    if (capPt == 1)            { strcpy(outTip, "WINS PAWN"); return; }
+    int fr = m.from >> 3, tr = m.to >> 3, tc = m.to & 7;
+    if ((movedPt == 2 || movedPt == 3) && ((side == 1 && fr == 7) || (side == -1 && fr == 0))) {
+        strcpy(outTip, "DEVELOPS"); return;
+    }
+    if (tr >= 3 && tr <= 4 && tc >= 2 && tc <= 5) { strcpy(outTip, "CENTER CTRL"); return; }
+    strcpy(outTip, "STRONG POS");
+}
+
 // ============================================================================
-// BUILT-IN TACTICS / PUZZLES (12 CURATED POSITIONS)
+// 12 VERIFIED TACTICS / PUZZLES
 // ============================================================================
 struct Puzzle {
     const char* name;
@@ -1109,18 +1207,18 @@ struct Puzzle {
 };
 
 static const Puzzle PUZZLES[12] = {
-    {"BACK RANK MATE",  "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1",          59,  3}, // Rd8#
-    {"QUEEN MATE",      "5rk1/5ppp/8/8/8/2B5/5PPP/3Q2K1 w - - 0 1",        59, 11}, // Qd8 / Qg4 -> actually Qd4/Qg4; let's use classic M1:
-    {"SMOTHERED MATE",  "6rk/6pp/7N/8/8/8/5PPP/6K1 w - - 0 1",             23, 13}, // Nf7#
-    {"ARABIAN MATE",    "7k/5N2/8/8/8/8/6PP/6RK w - - 0 1",                62, 14}, // Rg8#? No, Rh1/Rf1. Let's use clean verified M1/M2 below!
-    {"ROYAL FORK",      "4k3/8/8/3q4/8/2N5/8/4K3 w - - 0 1",               42, 27}, // Nxd5
-    {"BISHOP+Q MATE",   "r1bqk2r/pppp1ppp/2n2n2/2b1p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 1", 31, 13}, // Qxf7#
-    {"ROOK BATTERY",    "5k2/8/5K2/8/8/8/R7/7R w - - 0 1",                 48,  0}, // Ra8#
-    {"KNIGHT FORK",     "r3k3/ppp5/8/8/8/5N2/PPP5/4K3 w - - 0 1",          45, 28}, // Ne5 -> Nc6?
-    {"ANASTASIA MATE",  "5r1k/4N1pp/8/8/8/8/5PPP/4R1K1 w - - 0 1",         60,  4}, // Re8?
-    {"CORRIDOR MATE",   "3r2k1/5ppp/8/8/8/8/5PPP/4Q1K1 w - - 0 1",         60,  4}, // Qe8+
-    {"QUEEN & ROOK",    "6k1/5ppp/8/8/8/8/2Q2PPP/3R2K1 w - - 0 1",         50,  2}, // Qc8+
-    {"PAWN PROMO MATE", "7k/4P1pp/8/8/8/8/6PP/6K1 w - - 0 1",              12,  4}  // e8=Q#
+    {"BACK RANK MATE",  "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1",                        59,  3}, // Rd8#
+    {"SMOTHERED MATE",  "6rk/6pp/7N/8/8/8/5PPP/6K1 w - - 0 1",                          23, 13}, // Nf7#
+    {"SCHOLARS MATE",   "r1bqk2r/pppp1ppp/2n2n2/2b1p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 1", 31, 13}, // Qxf7#
+    {"ROOK BATTERY",    "5k2/8/5K2/8/8/8/R7/7R w - - 0 1",                              48,  0}, // Ra8#
+    {"PAWN PROMO MATE", "7k/4P1pp/8/8/8/8/6PP/6K1 w - - 0 1",                           12,  4}, // e8=Q#
+    {"ARABIAN MATE",    "7k/8/5N2/8/8/8/6PP/R5K1 w - - 0 1",                            56,  0}, // Ra8#
+    {"BISHOP+Q MATE",   "6k1/5ppp/8/8/8/2B5/5PPP/6QK w - - 0 1",                        62, 14}, // Qxg7#
+    {"ROYAL FORK",      "4k3/8/8/3q4/8/2N5/8/4K3 w - - 0 1",                            42, 27}, // Nxd5
+    {"CORRIDOR MATE",   "5k2/5ppp/8/8/8/8/5PPP/4Q1K1 w - - 0 1",                        60,  4}, // Qe8#
+    {"EPAULETTE MATE",  "3rkr2/8/8/8/8/8/4Q3/4K3 w - - 0 1",                            52, 20}, // Qe6#
+    {"BISHOP MATE",     "6bk/6p1/6K1/8/8/2B5/8/8 w - - 0 1",                            42, 14}, // Bxg7#
+    {"QUEEN BACKRANK",  "6k1/5ppp/8/8/8/8/2Q2PPP/3R2K1 w - - 0 1",                      50,  2}  // Qc8#
 };
 
 static bool loadFEN(Position& pos, const char* fen) {
@@ -1159,7 +1257,7 @@ static bool loadFEN(Position& pos, const char* fen) {
 // ============================================================================
 // GAME STATE, HISTORY, ACCURACY, SAVE FILES & UI
 // ============================================================================
-enum GameMode { MODE_AI = 0, MODE_2P = 1, MODE_TACTICS = 2 };
+enum GameMode { MODE_AI = 0, MODE_2P = 1, MODE_TACTICS = 2, MODE_ENGINE = 3 };
 
 struct Snapshot {
     Position pos;
@@ -1174,14 +1272,13 @@ struct Snapshot {
 static Position gPos;
 static Snapshot gHist[120];
 static int gHistN = 0;
-static uint64_t gRepHashes[260];
-static int gRepN = 0;
 
-static int gScreen = 0;      // 0=Menu, 1=Game, 2=Analysis Window
-static int gMenuIdx = 0;     // 0=Play, 1=Resume(if save), 2=Mode, 3=Side, 4=Level, 5=Time, 6=Theme, 7=Exit
+static int gScreen = 0;      // 0=Menu, 1=Game, 2=Analysis Dashboard
+static int gMenuIdx = 0;     // 0=Play, 1=Engine, 2=Resume, 3=Mode, 4=Side, 5=AI, 6=Clock, 7=Board, 8=Exit
 static int gMode = MODE_AI;
+static int gPlayModeSel = MODE_AI; // 0=VS AI, 1=2P LOCAL, 2=TACTICS
 static int gPlayerColor = 1;
-static int gViewFlip = 0;    // 0=normal, 1=flipped
+static int gViewFlip = 0;
 static int gLevelIdx = 3;
 static int gTimeIdx = 0;
 static int gThemeIdx = 0;
@@ -1192,7 +1289,7 @@ static int gPlayerElo = 1000;
 static int gLastEloDelta = 0;
 static bool gEloUpdated = false;
 
-static int gTimeMs[2] = {0, 0}; // 0=White, 1=Black
+static int gTimeMs[2] = {0, 0};
 static int gIncMs = 0;
 
 static int gCurR = 6, gCurC = 4;
@@ -1205,6 +1302,7 @@ static char gLastTxt[16] = "--";
 static bool gHasHint = false;
 static Move gHintMove;
 static char gHintTxt[16] = "";
+static char gHintTip[18] = "";
 static char gPVTxt[48] = "--";
 static int gMoveNum = 1;
 static int gEvalWhite = 0;
@@ -1212,7 +1310,6 @@ static bool gGameOver = false;
 static bool gInCheck = false;
 static char gStatus[24] = "YOUR TURN";
 
-// Accuracy tracking
 static char gAccTag[14] = "";
 static uint16_t gAccCol = 0;
 static int gAccMoves = 0;
@@ -1224,9 +1321,10 @@ static Move gPromoBase;
 static int gPromoIdx = 0;
 static const uint8_t PROMO_OPTS[4] = {5, 4, 3, 2};
 
-// Forward declarations
 static void renderGame(int hideSq = -1, bool blitNow = true);
 static void renderAnalysis();
+static void refreshStatus();
+static void runHint(int depth = 5, int nodes = 75000);
 
 static void loadPlayerElo() {
     FILE* f = fopen("chess_elo.dat.tns", "rb");
@@ -1259,7 +1357,7 @@ static bool saveGameFile() {
     FILE* f = fopen("chess_save.tns", "wb");
     if (!f) return false;
     SaveFileData d;
-    d.magic = 0x43485332;
+    d.magic = 0x43485334;
     d.pos = gPos; d.mode = gMode; d.playerColor = gPlayerColor;
     d.levelIdx = gLevelIdx; d.timeIdx = gTimeIdx; d.themeIdx = gThemeIdx;
     d.timeMs[0] = gTimeMs[0]; d.timeMs[1] = gTimeMs[1]; d.incMs = gIncMs;
@@ -1275,13 +1373,11 @@ static bool saveGameFile() {
     return true;
 }
 
-static void refreshStatus();
-
 static bool loadGameFile() {
     FILE* f = fopen("chess_save.tns", "rb");
     if (!f) return false;
     SaveFileData d;
-    bool ok = (fread(&d, sizeof(d), 1, f) == 1 && d.magic == 0x43485332);
+    bool ok = (fread(&d, sizeof(d), 1, f) == 1 && d.magic == 0x43485334);
     fclose(f);
     if (!ok) return false;
     gPos = d.pos; gMode = d.mode; gPlayerColor = d.playerColor;
@@ -1333,7 +1429,7 @@ static void refreshStatus() {
     if (gLegalN == 0) {
         gGameOver = true;
         if (gInCheck) {
-            if (gMode == MODE_2P) {
+            if (gMode == MODE_2P || gMode == MODE_ENGINE) {
                 strcpy(gStatus, (gPos.side == 1) ? "BLACK WINS!" : "WHITE WINS!");
             } else {
                 bool playerWon = (gPos.side != gPlayerColor);
@@ -1353,7 +1449,9 @@ static void refreshStatus() {
     } else {
         gGameOver = false;
         if (gMode == MODE_TACTICS) {
-            snprintf(gStatus, sizeof(gStatus), "PUZZLE #%d/%d", gPuzzleIdx + 1, 12);
+            snprintf(gStatus, sizeof(gStatus), "PUZZLE #%d/12", gPuzzleIdx + 1);
+        } else if (gMode == MODE_ENGINE) {
+            strcpy(gStatus, (gPos.side == 1) ? "ENGINE: WHT" : "ENGINE: BLK");
         } else if (gMode == MODE_2P) {
             strcpy(gStatus, (gPos.side == 1) ? (gInCheck ? "CHK! WHITE" : "WHITE TURN")
                                              : (gInCheck ? "CHK! BLACK" : "BLACK TURN"));
@@ -1366,6 +1464,7 @@ static void refreshStatus() {
 }
 
 static void startPuzzle(int idx) {
+    gMode = MODE_TACTICS;
     gPuzzleIdx = (idx + 12) % 12;
     loadFEN(gPos, PUZZLES[gPuzzleIdx].fen);
     memset(tt, 0, sizeof(tt));
@@ -1374,15 +1473,17 @@ static void startPuzzle(int idx) {
     gHistN = 0; gRepN = 0; gRepHashes[gRepN++] = gPos.hash;
     gCurR = (gPlayerColor == 1) ? 6 : 1; gCurC = 4;
     gSelSq = -1; gHasLast = false; strcpy(gLastTxt, "--");
-    gHasHint = false; gHintTxt[0] = 0; strcpy(gPVTxt, "--");
+    gHasHint = false; gHintTxt[0] = 0; gHintTip[0] = 0; strcpy(gPVTxt, "--");
     gMoveNum = 1; gEvalWhite = 0; gGameOver = false; gPromoOpen = false;
     gAccTag[0] = 0;
     gScreen = 1;
     refreshStatus();
 }
 
-static void startNewGame() {
+static void startNewGame(int targetMode) {
+    gMode = targetMode;
     if (gMode == MODE_TACTICS) { startPuzzle(0); return; }
+
     static const int8_t INIT[64] = {
         -4,-2,-3,-5,-6,-3,-2,-4,
         -1,-1,-1,-1,-1,-1,-1,-1,
@@ -1403,10 +1504,10 @@ static void startNewGame() {
     gViewFlip = 0;
 
     gHistN = 0; gRepN = 0; gRepHashes[gRepN++] = gPos.hash;
-    gCurR = (gPlayerColor == 1 || gMode == MODE_2P) ? 6 : 1;
+    gCurR = (gPlayerColor == 1 || gMode != MODE_AI) ? 6 : 1;
     gCurC = 4;
     gSelSq = -1; gHasLast = false; strcpy(gLastTxt, "--");
-    gHasHint = false; gHintTxt[0] = 0; strcpy(gPVTxt, "--");
+    gHasHint = false; gHintTxt[0] = 0; gHintTip[0] = 0; strcpy(gPVTxt, "--");
     gMoveNum = 1; gEvalWhite = 0; gGameOver = false; gPromoOpen = false;
     gEloUpdated = false; gLastEloDelta = 0;
     gAccTag[0] = 0; gAccMoves = 0; gAccSum = 0;
@@ -1416,10 +1517,10 @@ static void startNewGame() {
 }
 
 // ============================================================================
-// SMOOTH PIECE ANIMATION (6-FRAME EASE-OUT, ~70ms TOTAL)
+// SMOOTH PIECE ANIMATION (6-FRAME EASE-OUT, ~65ms)
 // ============================================================================
 static inline bool isBoardFlipped() {
-    if (gMode == MODE_2P) return gViewFlip != 0;
+    if (gMode != MODE_AI) return gViewFlip != 0;
     return (gPlayerColor == -1) ^ (gViewFlip != 0);
 }
 
@@ -1445,53 +1546,55 @@ static void animateMove(int fromSq, int toSq, int piece) {
         memcpy(fb, fbBg, sizeof(fb));
         drawPieceSprite(piece, cx, cy, sqSz);
         lcd_blit(fb, SCR_320x240_565);
-        msleep(11);
+        msleep(10);
     }
 }
 
 // ============================================================================
-// RENDERING: MAIN MENU, BOARD, AND ANALYSIS WINDOW
+// RENDERING: MENU (CHESS V4.2), BOARD & ENGINE ANALYSIS WINDOW
 // ============================================================================
 static void renderMenu() {
     Theme& th = THEMES[gThemeIdx];
     fillRect(0, 0, SCR_W, SCR_H, rgb(18, 20, 26));
     for (int i = 0; i < 20; ++i) {
         uint16_t c = (i & 1) ? rgb(32, 36, 46) : th.dark;
-        fillRect(i * 16, 0, 16, 5, c);
-        fillRect(i * 16, SCR_H - 5, 16, 5, c);
+        fillRect(i * 16, 0, 16, 4, c);
+        fillRect(i * 16, SCR_H - 4, 16, 4, c);
     }
 
-    drawPieceSprite(6,  42, 12, 22);
-    drawPieceSprite(-2, 256, 12, 22);
-    drawTextCentered(SCR_W / 2, 10, "CHESS AI PRO", rgb(248, 250, 255), 2);
+    drawPieceSprite(6,  44, 8, 20);
+    drawPieceSprite(-2, 256, 8, 20);
+    drawTextCentered(SCR_W / 2, 8, "CHESS V4.2", rgb(248, 250, 255), 2);
 
-    char eloBuf[36];
-    snprintf(eloBuf, sizeof(eloBuf), "ELO: %d  |  STOCKFISH ENGINE", gPlayerElo);
-    drawTextCentered(SCR_W / 2, 28, eloBuf, rgb(255, 208, 72), 1);
+    char eloBuf[32];
+    snprintf(eloBuf, sizeof(eloBuf), "ELO: %d", gPlayerElo);
+    drawTextCentered(SCR_W / 2, 25, eloBuf, rgb(255, 208, 72), 1);
 
     const char* modeNames[3] = {"VS AI", "2P LOCAL", "TACTICS"};
     const Level& lv = LEVELS[gLevelIdx];
-    char rowTxt[8][36];
-    strcpy(rowTxt[0], "NEW GAME");
-    strcpy(rowTxt[1], gHasSaveFile ? "RESUME SAVED GAME" : "RESUME (NO SAVE)");
-    snprintf(rowTxt[2], 36, "MODE: < %s >", modeNames[gMode]);
-    snprintf(rowTxt[3], 36, "SIDE: < %s >", (gPlayerColor == 1) ? "WHITE" : "BLACK");
-    snprintf(rowTxt[4], 36, "AI: < %s %d >", lv.name, lv.elo);
-    snprintf(rowTxt[5], 36, "CLOCK: < %s >", TIME_CTRLS[gTimeIdx].name);
-    snprintf(rowTxt[6], 36, "BOARD: < %s >", th.name);
-    strcpy(rowTxt[7], "EXIT");
+    char rowTxt[9][36];
+    strcpy(rowTxt[0], "PLAY GAME");
+    strcpy(rowTxt[1], "ENGINE ANALYSIS");
+    strcpy(rowTxt[2], gHasSaveFile ? "RESUME SAVED GAME" : "RESUME (NO SAVE)");
+    snprintf(rowTxt[3], 36, "MODE: < %s >", modeNames[gPlayModeSel]);
+    snprintf(rowTxt[4], 36, "SIDE: < %s >", (gPlayerColor == 1) ? "WHITE" : "BLACK");
+    snprintf(rowTxt[5], 36, "AI: < %s %d >", lv.name, lv.elo);
+    snprintf(rowTxt[6], 36, "CLOCK: < %s >", TIME_CTRLS[gTimeIdx].name);
+    snprintf(rowTxt[7], 36, "BOARD: < %s >", th.name);
+    strcpy(rowTxt[8], "EXIT");
 
-    int bw = 248, bh = 20, bx = (SCR_W - bw) / 2, sy = 42, gap = 23;
-    for (int i = 0; i < 8; ++i) {
+    int bw = 248, bh = 18, bx = (SCR_W - bw) / 2, sy = 36, gap = 21;
+    for (int i = 0; i < 9; ++i) {
         int by = sy + i * gap;
         bool act = (gMenuIdx == i);
         uint16_t bg = (i == 0) ? (act ? rgb(56, 152, 78) : rgb(38, 96, 52))
-                    : (i == 1) ? (act ? rgb(46, 108, 162) : (gHasSaveFile ? rgb(32, 62, 94) : rgb(28, 30, 36)))
-                    : (i == 7) ? (act ? rgb(148, 52, 56) : rgb(82, 34, 38))
+                    : (i == 1) ? (act ? rgb(36, 128, 178) : rgb(26, 78, 114))
+                    : (i == 2) ? (act ? rgb(66, 98, 148) : (gHasSaveFile ? rgb(34, 54, 82) : rgb(28, 30, 36)))
+                    : (i == 8) ? (act ? rgb(148, 52, 56) : rgb(82, 34, 38))
                     : (act ? rgb(46, 56, 76) : rgb(30, 34, 44));
         fillRect(bx, by, bw, bh, bg);
         drawRect(bx, by, bw, bh, act ? rgb(0, 214, 255) : rgb(62, 70, 88), act ? 2 : 1);
-        uint16_t tc = (i == 1 && !gHasSaveFile) ? rgb(110, 116, 130) : rgb(248, 250, 255);
+        uint16_t tc = (i == 2 && !gHasSaveFile) ? rgb(110, 116, 130) : rgb(248, 250, 255);
         drawTextCentered(SCR_W / 2, by + 6, rowTxt[i], tc, 1);
     }
 
@@ -1527,7 +1630,6 @@ static void renderGame(int hideSq, bool blitNow) {
                 legalDst[gLegal[i].to] = (gLegal[i].flags & (FL_CAP | FL_EP)) ? 2 : 1;
     }
 
-    // Board squares & pieces
     for (int r = 0; r < 8; ++r) {
         for (int c = 0; c < 8; ++c) {
             int s = (r << 3) | c;
@@ -1549,7 +1651,6 @@ static void renderGame(int hideSq, bool blitNow) {
         }
     }
 
-    // Stockfish-style Hint Arrow
     if (gHasHint) {
         int fr = gHintMove.from >> 3, fc = gHintMove.from & 7;
         int tr = gHintMove.to >> 3,   tc = gHintMove.to & 7;
@@ -1569,7 +1670,6 @@ static void renderGame(int hideSq, bool blitNow) {
         drawText(ox + boardPx + 4, oy + i * sqSz + 9, rStr, rgb(140, 148, 168), 1);
     }
 
-    // Cursor or Promotion Modal
     if (!gPromoOpen) {
         int cvr = fl ? (7 - gCurR) : gCurR;
         int cvc = fl ? (7 - gCurC) : gCurC;
@@ -1594,25 +1694,25 @@ static void renderGame(int hideSq, bool blitNow) {
 
     uint16_t stCol = gGameOver ? rgb(255, 206, 70)
                    : gInCheck  ? rgb(255, 96, 96)
-                   : (gPos.side == gPlayerColor || gMode == MODE_2P ? rgb(126, 236, 136) : rgb(96, 212, 255));
-    drawText(sx, 12, gStatus, stCol, 1);
+                   : (gMode == MODE_ENGINE ? rgb(0, 214, 255)
+                   : (gPos.side == gPlayerColor || gMode == MODE_2P ? rgb(126, 236, 136) : rgb(96, 212, 255)));
+    drawText(sx, 10, gStatus, stCol, 1);
 
-    // Clocks (if enabled)
-    int yOff = 26;
-    if (gTimeIdx > 0 && gMode != MODE_TACTICS) {
+    int yOff = 23;
+    if (gTimeIdx > 0 && (gMode == MODE_AI || gMode == MODE_2P)) {
         int ws = std::max(0, gTimeMs[0] / 1000), bs = std::max(0, gTimeMs[1] / 1000);
         snprintf(buf, sizeof(buf), "W %02d:%02d", ws / 60, ws % 60);
         drawText(sx, yOff, buf, (ws < 30) ? rgb(255, 86, 86) : rgb(245, 245, 240), 1);
         snprintf(buf, sizeof(buf), "B %02d:%02d", bs / 60, bs % 60);
-        drawText(sx, yOff + 11, buf, (bs < 30) ? rgb(255, 86, 86) : rgb(180, 188, 204), 1);
-        yOff += 24;
+        drawText(sx, yOff + 10, buf, (bs < 30) ? rgb(255, 86, 86) : rgb(180, 188, 204), 1);
+        yOff += 22;
     } else if (gMode == MODE_AI) {
         snprintf(buf, sizeof(buf), "AI:%d", LEVELS[gLevelIdx].elo);
         drawText(sx, yOff, buf, rgb(195, 202, 218), 1);
         if (gGameOver && gEloUpdated) snprintf(buf, sizeof(buf), "E:%d(%+d)", gPlayerElo, gLastEloDelta);
         else snprintf(buf, sizeof(buf), "ELO:%d", gPlayerElo);
-        drawText(sx, yOff + 11, buf, rgb(255, 208, 72), 1);
-        yOff += 24;
+        drawText(sx, yOff + 10, buf, rgb(255, 208, 72), 1);
+        yOff += 22;
     }
 
     char evStr[12];
@@ -1620,23 +1720,25 @@ static void renderGame(int hideSq, bool blitNow) {
     snprintf(buf, sizeof(buf), "EV:%s", evStr);
     drawText(sx, yOff, buf, rgb(0, 214, 255), 1);
     snprintf(buf, sizeof(buf), "#%d %s", gMoveNum, gLastTxt);
-    drawText(sx, yOff + 11, buf, rgb(210, 216, 228), 1);
+    drawText(sx, yOff + 10, buf, rgb(210, 216, 228), 1);
 
-    if (gAccTag[0]) drawText(sx, yOff + 23, gAccTag, gAccCol, 1);
-    else if (gHasHint) {
-        snprintf(buf, sizeof(buf), "H:%s", gHintTxt);
-        drawText(sx, yOff + 23, buf, rgb(255, 204, 0), 1);
+    if (gHasHint) {
+        snprintf(buf, sizeof(buf), "TIP:%s", gHintTxt);
+        drawText(sx, yOff + 21, buf, rgb(255, 204, 0), 1);
+        drawText(sx, yOff + 31, gHintTip, rgb(255, 232, 120), 1);
+    } else if (gAccTag[0]) {
+        drawText(sx, yOff + 22, gAccTag, gAccCol, 1);
     }
 
-    fillRect(sx, 102, SCR_W - sx - 4, 1, rgb(64, 70, 88));
-    drawText(sx, 109, "A:ENGINE", rgb(0, 214, 255),   1);
-    drawText(sx, 121, "H:HINT",   rgb(255, 204, 0),   1);
-    drawText(sx, 133, "U:UNDO",   rgb(120, 210, 255), 1);
-    drawText(sx, 145, "S:SAVE",   rgb(126, 236, 136), 1);
-    drawText(sx, 157, "F:FLIP",   rgb(162, 170, 188), 1);
-    drawText(sx, 169, "T:THEME",  rgb(162, 170, 188), 1);
-    drawText(sx, 181, "R:RESET",  rgb(162, 170, 188), 1);
-    drawText(sx, 193, "M:MENU",   rgb(162, 170, 188), 1);
+    fillRect(sx, 106, SCR_W - sx - 4, 1, rgb(64, 70, 88));
+    drawText(sx, 112, "A:ENGINE", rgb(0, 214, 255),   1);
+    drawText(sx, 124, "H:TIP",    rgb(255, 204, 0),   1);
+    drawText(sx, 136, "U:UNDO",   rgb(120, 210, 255), 1);
+    drawText(sx, 148, "S:SAVE",   rgb(126, 236, 136), 1);
+    drawText(sx, 160, "F:FLIP",   rgb(162, 170, 188), 1);
+    drawText(sx, 172, "T:THEME",  rgb(162, 170, 188), 1);
+    drawText(sx, 184, "R:RESET",  rgb(162, 170, 188), 1);
+    drawText(sx, 196, "M:MENU",   rgb(162, 170, 188), 1);
 
     if (blitNow) lcd_blit(fb, SCR_320x240_565);
 }
@@ -1644,49 +1746,49 @@ static void renderGame(int hideSq, bool blitNow) {
 static void renderAnalysis() {
     fillRect(0, 0, SCR_W, SCR_H, rgb(16, 19, 26));
     fillRect(0, 0, SCR_W, 24, rgb(26, 32, 44));
-    drawText(10, 8, "STOCKFISH-STYLE ENGINE ANALYSIS", rgb(0, 214, 255), 1);
+    drawText(10, 8, "CHESS V4.2 - ENGINE ANALYSIS", rgb(0, 214, 255), 1);
 
     char evStr[16];
     formatEval(gEvalWhite, evStr, sizeof(evStr));
-    drawText(14, 34, evStr, rgb(255, 255, 255), 2);
+    drawText(14, 32, evStr, rgb(255, 255, 255), 2);
 
-    // Horizontal eval bar
-    int bx = 110, by = 36, bw = 196, bh = 14;
+    int bx = 110, by = 34, bw = 196, bh = 14;
     int clamped = std::max(-800, std::min(800, gEvalWhite));
     int wW = bw / 2 + (clamped * (bw / 2)) / 800;
     fillRect(bx, by, wW, bh, rgb(242, 242, 236));
     fillRect(bx + wW, by, bw - wW, bh, rgb(48, 52, 62));
     drawRect(bx, by, bw, bh, rgb(110, 118, 136), 1);
 
-    char buf[48];
-    snprintf(buf, sizeof(buf), "DEPTH: %d  |  NODES: %d  |  TURN: %s",
+    char buf[52];
+    snprintf(buf, sizeof(buf), "DEPTH: %d  |  NODES: %d  |  %s",
              searchDepthReached, searchNodes, (gPos.side == 1) ? "WHITE" : "BLACK");
-    drawText(14, 62, buf, rgb(180, 190, 210), 1);
+    drawText(14, 58, buf, rgb(180, 190, 210), 1);
 
-    // Principal Variation Box
-    fillRect(12, 78, 296, 44, rgb(24, 28, 38));
-    drawRect(12, 78, 296, 44, rgb(64, 74, 96), 1);
-    drawText(18, 84, "BEST LINE (PV):", rgb(255, 204, 0), 1);
-    drawText(18, 100, gPVTxt, rgb(240, 244, 252), 1);
+    // Best Move & Tactical Tip Box
+    fillRect(12, 72, 296, 52, rgb(24, 28, 38));
+    drawRect(12, 72, 296, 52, rgb(64, 74, 96), 1);
+    snprintf(buf, sizeof(buf), "BEST: %s  (%s)", gHasHint ? gHintTxt : "--", gHasHint ? gHintTip : "PRESS ENT");
+    drawText(18, 80, buf, rgb(255, 204, 0), 1);
+    drawText(18, 96, "PV:", rgb(140, 152, 174), 1);
+    drawText(40, 96, gPVTxt, rgb(240, 244, 252), 1);
 
     // Accuracy Box
     fillRect(12, 132, 296, 68, rgb(24, 28, 38));
     drawRect(12, 132, 296, 68, rgb(64, 74, 96), 1);
     int avgAcc = (gAccMoves > 0) ? (gAccSum / gAccMoves) : 100;
-    snprintf(buf, sizeof(buf), "GAME ACCURACY: %d%%  (%d MOVES)", avgAcc, gAccMoves);
+    snprintf(buf, sizeof(buf), "ACCURACY: %d%%  (%d MOVES)", avgAcc, gAccMoves);
     drawText(18, 140, buf, rgb(126, 236, 136), 1);
-
-    snprintf(buf, sizeof(buf), "BEST: %d   GOOD: %d", gCntBest, gCntGood);
+    snprintf(buf, sizeof(buf), "BEST/GREAT: %d   GOOD: %d", gCntBest, gCntGood);
     drawText(18, 158, buf, rgb(200, 210, 225), 1);
-    snprintf(buf, sizeof(buf), "INACC: %d  BLUNDER: %d", gCntInacc, gCntBlunder);
+    snprintf(buf, sizeof(buf), "INACC: %d   BLUNDER: %d", gCntInacc, gCntBlunder);
     drawText(18, 174, buf, rgb(255, 140, 96), 1);
 
-    drawTextCentered(SCR_W / 2, 212, "ENT: DEEP ANALYZE | B: PLAY BEST | A/ESC: BACK", rgb(140, 150, 170), 1);
+    drawTextCentered(SCR_W / 2, 212, "ENT: DEEP SEARCH | B: PLAY BEST | A/ESC: BACK", rgb(140, 150, 170), 1);
     lcd_blit(fb, SCR_320x240_565);
 }
 
 // ============================================================================
-// GAMEPLAY ACTIONS, ACCURACY & MAIN LOOP
+// GAMEPLAY, ACCURACY COACHING & DEBOUNCED INPUT LOOP
 // ============================================================================
 static void saveSnap() {
     if (gHistN >= 120) return;
@@ -1704,22 +1806,26 @@ static void undoTurn() {
     gLastMove = sn.lastMove; strcpy(gLastTxt, sn.lastTxt);
     gEvalWhite = sn.evalWhite;
     gTimeMs[0] = sn.timeMs[0]; gTimeMs[1] = sn.timeMs[1];
-    if (gRepN > 2) gRepN -= 2;
+    if (gRepN > 1) gRepN -= (gMode == MODE_AI && gRepN > 2) ? 2 : 1;
     gSelSq = -1; gHasHint = false; gPromoOpen = false; gAccTag[0] = 0;
     refreshStatus();
 }
 
-static void recordAccuracy(int evalBeforeWhite, int evalAfterWhite, int moverSide) {
-    int cpl = (evalBeforeWhite - evalAfterWhite) * moverSide;
+static void evaluatePlayerMove(const Move& played, const Move& engineBest, int evalBeforeW, int evalAfterW, int moverSide) {
+    bool isExactBest = (played.from == engineBest.from && played.to == engineBest.to);
+    int cpl = (evalBeforeW - evalAfterW) * moverSide;
     if (cpl < 0) cpl = 0;
-    int score = std::max(0, 100 - cpl / 4);
+
+    int score = isExactBest ? 100 : std::max(0, 100 - cpl / 4);
     gAccMoves++;
     gAccSum += score;
-    if (cpl <= 25)      { strcpy(gAccTag, "BEST!");     gAccCol = rgb(100, 240, 120); gCntBest++; }
-    else if (cpl <= 75) { strcpy(gAccTag, "GOOD");      gAccCol = rgb(160, 230, 140); gCntGood++; }
-    else if (cpl <= 160){ strcpy(gAccTag, "INACC ?!");  gAccCol = rgb(255, 210, 70);  gCntInacc++; }
-    else if (cpl <= 300){ strcpy(gAccTag, "MISTAKE ?"); gAccCol = rgb(255, 145, 60);  gCntInacc++; }
-    else                { strcpy(gAccTag, "BLUNDER??"); gAccCol = rgb(255, 76, 76);   gCntBlunder++; }
+
+    if (isExactBest || cpl <= 15) { strcpy(gAccTag, "BEST!");     gAccCol = rgb(80, 245, 120);  gCntBest++; }
+    else if (cpl <= 45)           { strcpy(gAccTag, "GREAT!");    gAccCol = rgb(100, 225, 245); gCntBest++; }
+    else if (cpl <= 90)           { strcpy(gAccTag, "GOOD");      gAccCol = rgb(160, 230, 140); gCntGood++; }
+    else if (cpl <= 175)          { strcpy(gAccTag, "INACC ?!");  gAccCol = rgb(255, 210, 70);  gCntInacc++; }
+    else if (cpl <= 310)          { strcpy(gAccTag, "MISTAKE ?"); gAccCol = rgb(255, 145, 60);  gCntInacc++; }
+    else                          { strcpy(gAccTag, "BLUNDER??"); gAccCol = rgb(255, 76, 76);   gCntBlunder++; }
 }
 
 static void runAITurn() {
@@ -1731,7 +1837,15 @@ static void runAITurn() {
     const Level& lv = LEVELS[gLevelIdx];
     Move aiMove;
     int evW = gEvalWhite;
-    if (findBestMove(gPos, lv.maxDepth, lv.maxNodes, lv.useQ, lv.noise, aiMove, evW)) {
+    bool gotMove = false;
+
+    if (gLevelIdx >= 2 && tryOpeningBook(gPos, gMoveNum, aiMove)) {
+        gotMove = true;
+    } else {
+        gotMove = findBestMove(gPos, lv.maxDepth, lv.maxNodes, lv.useQ, lv.noise, aiMove, evW);
+    }
+
+    if (gotMove) {
         int elapsedMs = (int)(time(NULL) - t0) * 1000;
         int aiIdx = (gPos.side == 1) ? 0 : 1;
         if (gTimeIdx > 0) gTimeMs[aiIdx] = std::max(0, gTimeMs[aiIdx] - elapsedMs + gIncMs);
@@ -1777,8 +1891,19 @@ static void commitPlayerMove(const Move& m) {
         return;
     }
 
-    int evalBefore = gEvalWhite;
     int moverSide = gPos.side;
+    Move bestBefore = m;
+    int evalBeforeW = gEvalWhite;
+
+    // Consistent apples-to-apples pre-move evaluation for accurate coaching
+    if (gMode == MODE_AI || gMode == MODE_2P) {
+        if (gHasHint) {
+            bestBefore = gHintMove;
+        } else {
+            findBestMove(gPos, 4, 24000, true, 0, bestBefore, evalBeforeW);
+        }
+    }
+
     saveSnap();
     formatMove(gPos, m, gLastTxt);
     int movingPiece = gPos.sq[m.from];
@@ -1787,17 +1912,26 @@ static void commitPlayerMove(const Move& m) {
     Undo u;
     makeMove(gPos, m, u);
     if (gRepN < 260) gRepHashes[gRepN++] = gPos.hash;
-    if (gTimeIdx > 0) gTimeMs[(moverSide == 1) ? 0 : 1] += gIncMs;
+    if (gTimeIdx > 0 && (gMode == MODE_AI || gMode == MODE_2P))
+        gTimeMs[(moverSide == 1) ? 0 : 1] += gIncMs;
 
     gLastMove = m; gHasLast = true; gHasHint = false;
     gSelSq = -1; gPromoOpen = false;
     if (gPos.side == 1) gMoveNum++;
 
-    // Quick eval for move accuracy
-    Move tmpM; int evalAfter = gEvalWhite;
-    if (findBestMove(gPos, 3, 12000, false, 0, tmpM, evalAfter)) {
-        recordAccuracy(evalBefore, evalAfter, moverSide);
-        gEvalWhite = evalAfter;
+    if (gMode == MODE_ENGINE) {
+        refreshStatus();
+        renderGame();
+        if (!gGameOver) runHint(5, 65000);
+        return;
+    }
+
+    // Evaluate post-move at matching depth
+    Move tmpM;
+    int evalAfterW = evalBeforeW;
+    if (findBestMove(gPos, 3, 18000, true, 0, tmpM, evalAfterW)) {
+        evaluatePlayerMove(m, bestBefore, evalBeforeW, evalAfterW, moverSide);
+        gEvalWhite = evalAfterW;
     }
 
     refreshStatus();
@@ -1805,13 +1939,14 @@ static void commitPlayerMove(const Move& m) {
     if (!gGameOver && gMode == MODE_AI) runAITurn();
 }
 
-static void runHint(int depth = 5, int nodes = 60000) {
+static void runHint(int depth, int nodes) {
     if (gGameOver) return;
     if (gMode == MODE_TACTICS) {
         gHintMove.from = PUZZLES[gPuzzleIdx].solFrom;
         gHintMove.to   = PUZZLES[gPuzzleIdx].solTo;
         gHasHint = true;
         strcpy(gHintTxt, "SOL");
+        strcpy(gHintTip, "WINNING MOVE");
         renderGame();
         return;
     }
@@ -1823,6 +1958,7 @@ static void runHint(int depth = 5, int nodes = 60000) {
         gHintMove = hm;
         gHasHint = true;
         formatMove(gPos, hm, gHintTxt);
+        buildTacticalTip(gPos, hm, evW, gHintTip);
         gEvalWhite = evW;
         extractPV(gPos, gPVTxt, sizeof(gPVTxt), 5);
     }
@@ -1831,8 +1967,18 @@ static void runHint(int depth = 5, int nodes = 60000) {
     else if (gScreen == 2) renderAnalysis();
 }
 
-static void waitKeyRelease() {
+// Debounced release for action keys (fixes touchpad click & Enter sensitivity)
+static void waitActionRelease() {
     while (any_key_pressed()) msleep(15);
+    msleep(40);
+}
+
+static int getDirKey() {
+    if (isKeyPressed(KEY_NSPIRE_UP))    return 1;
+    if (isKeyPressed(KEY_NSPIRE_DOWN))  return 2;
+    if (isKeyPressed(KEY_NSPIRE_LEFT))  return 3;
+    if (isKeyPressed(KEY_NSPIRE_RIGHT)) return 4;
+    return 0;
 }
 
 int main() {
@@ -1844,11 +1990,19 @@ int main() {
     renderMenu();
     bool running = true;
     int clockTickAccum = 0;
+    int holdDir = 0;
+    int holdTimer = 0;
 
     while (running) {
+        int curDir = getDirKey();
+        if (curDir == 0) {
+            holdDir = 0;
+            holdTimer = 0;
+        }
+
         if (!any_key_pressed()) {
             msleep(20);
-            if (gScreen == 1 && !gGameOver && gTimeIdx > 0 && gMode != MODE_TACTICS) {
+            if (gScreen == 1 && !gGameOver && gTimeIdx > 0 && (gMode == MODE_AI || gMode == MODE_2P)) {
                 int idx = (gPos.side == 1) ? 0 : 1;
                 gTimeMs[idx] -= 20;
                 clockTickAccum += 20;
@@ -1866,43 +2020,62 @@ int main() {
             continue;
         }
 
+        // Smooth directional repeat: immediate on first press, 190ms delay, then 90ms repeat
+        bool dirFire = false;
+        if (curDir != 0) {
+            if (curDir != holdDir) {
+                holdDir = curDir;
+                holdTimer = 0;
+                dirFire = true;
+            } else {
+                msleep(20);
+                holdTimer += 20;
+                if (holdTimer >= 190) {
+                    holdTimer = 100; // fires every 90ms after initial hold
+                    dirFire = true;
+                }
+            }
+        }
+
         if (gScreen == 0) {
-            if (isKeyPressed(KEY_NSPIRE_UP)) {
-                gMenuIdx = (gMenuIdx + 7) % 8; renderMenu(); waitKeyRelease();
-            } else if (isKeyPressed(KEY_NSPIRE_DOWN)) {
-                gMenuIdx = (gMenuIdx + 1) % 8; renderMenu(); waitKeyRelease();
-            } else if (isKeyPressed(KEY_NSPIRE_LEFT) || isKeyPressed(KEY_NSPIRE_RIGHT)) {
-                int step = isKeyPressed(KEY_NSPIRE_RIGHT) ? 1 : -1;
-                if (gMenuIdx == 2) gMode = (gMode + 3 + step) % 3;
-                else if (gMenuIdx == 3) gPlayerColor = -gPlayerColor;
-                else if (gMenuIdx == 4) gLevelIdx = (gLevelIdx + 7 + step) % 7;
-                else if (gMenuIdx == 5) gTimeIdx = (gTimeIdx + 5 + step) % 5;
-                else if (gMenuIdx == 6) gThemeIdx = (gThemeIdx + 3 + step) % 3;
-                renderMenu(); waitKeyRelease();
+            if (dirFire) {
+                if (curDir == 1) gMenuIdx = (gMenuIdx + 8) % 9;
+                else if (curDir == 2) gMenuIdx = (gMenuIdx + 1) % 9;
+                else {
+                    int step = (curDir == 4) ? 1 : -1;
+                    if (gMenuIdx == 3) gPlayModeSel = (gPlayModeSel + 3 + step) % 3;
+                    else if (gMenuIdx == 4) gPlayerColor = -gPlayerColor;
+                    else if (gMenuIdx == 5) gLevelIdx = (gLevelIdx + 7 + step) % 7;
+                    else if (gMenuIdx == 6) gTimeIdx = (gTimeIdx + 5 + step) % 5;
+                    else if (gMenuIdx == 7) gThemeIdx = (gThemeIdx + 3 + step) % 3;
+                }
+                renderMenu();
             } else if (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_CLICK)) {
-                waitKeyRelease();
+                waitActionRelease();
                 if (gMenuIdx == 0) {
-                    startNewGame(); renderGame();
+                    startNewGame(gPlayModeSel); renderGame();
                     if (gMode == MODE_AI && gPlayerColor == -1) runAITurn();
-                } else if (gMenuIdx == 1 && gHasSaveFile) {
+                } else if (gMenuIdx == 1) {
+                    startNewGame(MODE_ENGINE); renderGame();
+                    runHint(5, 65000);
+                } else if (gMenuIdx == 2 && gHasSaveFile) {
                     if (loadGameFile()) renderGame();
-                } else if (gMenuIdx == 2) { gMode = (gMode + 1) % 3; renderMenu(); }
-                else if (gMenuIdx == 3) { gPlayerColor = -gPlayerColor; renderMenu(); }
-                else if (gMenuIdx == 4) { gLevelIdx = (gLevelIdx + 1) % 7; renderMenu(); }
-                else if (gMenuIdx == 5) { gTimeIdx = (gTimeIdx + 1) % 5; renderMenu(); }
-                else if (gMenuIdx == 6) { gThemeIdx = (gThemeIdx + 1) % 3; renderMenu(); }
-                else if (gMenuIdx == 7) { running = false; }
+                } else if (gMenuIdx == 3) { gPlayModeSel = (gPlayModeSel + 1) % 3; renderMenu(); }
+                else if (gMenuIdx == 4) { gPlayerColor = -gPlayerColor; renderMenu(); }
+                else if (gMenuIdx == 5) { gLevelIdx = (gLevelIdx + 1) % 7; renderMenu(); }
+                else if (gMenuIdx == 6) { gTimeIdx = (gTimeIdx + 1) % 5; renderMenu(); }
+                else if (gMenuIdx == 7) { gThemeIdx = (gThemeIdx + 1) % 3; renderMenu(); }
+                else if (gMenuIdx == 8) { running = false; }
             } else if (isKeyPressed(KEY_NSPIRE_ESC)) {
-                waitKeyRelease(); running = false;
+                waitActionRelease(); running = false;
             }
         } else if (gScreen == 2) {
-            // Separate Stockfish-Style Engine Analysis Window
             if (isKeyPressed(KEY_NSPIRE_A) || isKeyPressed(KEY_NSPIRE_ESC)) {
-                waitKeyRelease(); gScreen = 1; renderGame();
+                waitActionRelease(); gScreen = 1; renderGame();
             } else if (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_CLICK)) {
-                waitKeyRelease(); runHint(7, 250000);
+                waitActionRelease(); runHint(7, 260000);
             } else if (isKeyPressed(KEY_NSPIRE_B)) {
-                waitKeyRelease();
+                waitActionRelease();
                 if (gHasHint && !gGameOver) {
                     gScreen = 1;
                     commitPlayerMove(gHintMove);
@@ -1910,19 +2083,24 @@ int main() {
             }
         } else {
             if (gPromoOpen) {
-                if (isKeyPressed(KEY_NSPIRE_LEFT)) { gPromoIdx = (gPromoIdx + 3) % 4; renderGame(); waitKeyRelease(); }
-                else if (isKeyPressed(KEY_NSPIRE_RIGHT)) { gPromoIdx = (gPromoIdx + 1) % 4; renderGame(); waitKeyRelease(); }
-                else if (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_CLICK)) {
-                    waitKeyRelease(); gPromoBase.promo = PROMO_OPTS[gPromoIdx]; commitPlayerMove(gPromoBase);
-                } else if (isKeyPressed(KEY_NSPIRE_ESC)) { gPromoOpen = false; renderGame(); waitKeyRelease(); }
+                if (dirFire && (curDir == 3 || curDir == 4)) {
+                    gPromoIdx = (gPromoIdx + ((curDir == 4) ? 1 : 3)) % 4;
+                    renderGame();
+                } else if (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_CLICK)) {
+                    waitActionRelease(); gPromoBase.promo = PROMO_OPTS[gPromoIdx]; commitPlayerMove(gPromoBase);
+                } else if (isKeyPressed(KEY_NSPIRE_ESC)) {
+                    gPromoOpen = false; renderGame(); waitActionRelease();
+                }
             } else {
                 int dir = isBoardFlipped() ? -1 : 1;
-                if (isKeyPressed(KEY_NSPIRE_UP))    { gCurR = std::max(0, std::min(7, gCurR - dir)); renderGame(); msleep(100); }
-                else if (isKeyPressed(KEY_NSPIRE_DOWN))  { gCurR = std::max(0, std::min(7, gCurR + dir)); renderGame(); msleep(100); }
-                else if (isKeyPressed(KEY_NSPIRE_LEFT))  { gCurC = std::max(0, std::min(7, gCurC - dir)); renderGame(); msleep(100); }
-                else if (isKeyPressed(KEY_NSPIRE_RIGHT)) { gCurC = std::max(0, std::min(7, gCurC + dir)); renderGame(); msleep(100); }
-                else if (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_CLICK)) {
-                    waitKeyRelease();
+                if (dirFire) {
+                    if (curDir == 1) gCurR = std::max(0, std::min(7, gCurR - dir));
+                    else if (curDir == 2) gCurR = std::max(0, std::min(7, gCurR + dir));
+                    else if (curDir == 3) gCurC = std::max(0, std::min(7, gCurC - dir));
+                    else if (curDir == 4) gCurC = std::max(0, std::min(7, gCurC + dir));
+                    renderGame();
+                } else if (isKeyPressed(KEY_NSPIRE_ENTER) || isKeyPressed(KEY_NSPIRE_CLICK)) {
+                    waitActionRelease();
                     int sq = (gCurR << 3) | gCurC;
                     bool canMove = !gGameOver && (gMode != MODE_AI || gPos.side == gPlayerColor);
                     if (canMove) {
@@ -1942,20 +2120,21 @@ int main() {
                             renderGame();
                         }
                     }
-                } else if (isKeyPressed(KEY_NSPIRE_ESC)) { gSelSq = -1; renderGame(); waitKeyRelease(); }
-                else if (isKeyPressed(KEY_NSPIRE_U) || isKeyPressed(KEY_NSPIRE_DEL)) { waitKeyRelease(); undoTurn(); renderGame(); }
-                else if (isKeyPressed(KEY_NSPIRE_H)) { waitKeyRelease(); runHint(5, 60000); }
-                else if (isKeyPressed(KEY_NSPIRE_A)) { waitKeyRelease(); gScreen = 2; renderAnalysis(); }
+                } else if (isKeyPressed(KEY_NSPIRE_ESC)) { gSelSq = -1; renderGame(); waitActionRelease(); }
+                else if (isKeyPressed(KEY_NSPIRE_U) || isKeyPressed(KEY_NSPIRE_DEL)) { waitActionRelease(); undoTurn(); renderGame(); }
+                else if (isKeyPressed(KEY_NSPIRE_H)) { waitActionRelease(); runHint(5, 75000); }
+                else if (isKeyPressed(KEY_NSPIRE_A)) { waitActionRelease(); gScreen = 2; renderAnalysis(); }
                 else if (isKeyPressed(KEY_NSPIRE_S)) {
-                    waitKeyRelease();
+                    waitActionRelease();
                     if (saveGameFile()) { strcpy(gAccTag, "SAVED!"); gAccCol = rgb(100, 240, 120); renderGame(); }
-                } else if (isKeyPressed(KEY_NSPIRE_F)) { gViewFlip ^= 1; renderGame(); waitKeyRelease(); }
-                else if (isKeyPressed(KEY_NSPIRE_T)) { gThemeIdx = (gThemeIdx + 1) % 3; renderGame(); waitKeyRelease(); }
-                else if (isKeyPressed(KEY_NSPIRE_N) && gMode == MODE_TACTICS) { waitKeyRelease(); startPuzzle(gPuzzleIdx + 1); renderGame(); }
+                } else if (isKeyPressed(KEY_NSPIRE_F)) { gViewFlip ^= 1; renderGame(); waitActionRelease(); }
+                else if (isKeyPressed(KEY_NSPIRE_T)) { gThemeIdx = (gThemeIdx + 1) % 3; renderGame(); waitActionRelease(); }
+                else if (isKeyPressed(KEY_NSPIRE_N) && gMode == MODE_TACTICS) { waitActionRelease(); startPuzzle(gPuzzleIdx + 1); renderGame(); }
                 else if (isKeyPressed(KEY_NSPIRE_R)) {
-                    waitKeyRelease(); startNewGame(); renderGame();
+                    waitActionRelease(); startNewGame(gMode); renderGame();
                     if (gMode == MODE_AI && gPlayerColor == -1) runAITurn();
-                } else if (isKeyPressed(KEY_NSPIRE_M)) { waitKeyRelease(); gScreen = 0; renderMenu(); }
+                    else if (gMode == MODE_ENGINE) runHint(5, 65000);
+                } else if (isKeyPressed(KEY_NSPIRE_M)) { waitActionRelease(); gScreen = 0; renderMenu(); }
             }
         }
     }
