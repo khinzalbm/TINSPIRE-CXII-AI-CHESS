@@ -877,7 +877,7 @@ static int genMoves(Position& pos, Move* out, bool capsOnly) {
 }
 
 // ============================================================================
-// EVALUATION & LIVE PROGRESSIVE SEARCH (WITH BACKGROUND CURSOR POLLING)
+// EVALUATION & TIME-CAPPED PROGRESSIVE SEARCH
 // ============================================================================
 static int evaluate(const Position& pos) {
     int score = 0, wB = 0, bB = 0, queens = 0;
@@ -956,6 +956,7 @@ static uint64_t gRepHashes[260];
 static int gRepN = 0;
 
 static int searchNodes, searchMaxNodes, searchDepthReached;
+static time_t searchDeadline = 0;
 static bool searchAbort, searchUseQ;
 static Move killers[32][2];
 static int historyTbl[2][64][64];
@@ -1002,14 +1003,21 @@ static void pickNext(Move* m, int n, int idx) {
     if (best != idx) std::swap(m[idx], m[best]);
 }
 
-static int quiesce(Position& pos, int alpha, int beta, int qDepth) {
+static inline bool checkSearchLimits() {
     if ((++searchNodes & 511) == 0) {
         pollSearchCursor();
-        if (searchNodes >= searchMaxNodes || isKeyPressed(KEY_NSPIRE_ESC)) {
+        if (searchNodes >= searchMaxNodes ||
+            (searchDeadline != 0 && time(NULL) >= searchDeadline) ||
+            isKeyPressed(KEY_NSPIRE_ESC)) {
             searchAbort = true;
-            return 0;
+            return true;
         }
     }
+    return false;
+}
+
+static int quiesce(Position& pos, int alpha, int beta, int qDepth) {
+    if (checkSearchLimits()) return 0;
     int standPat = pos.side * evaluate(pos);
     if (standPat >= beta) return beta;
     if (standPat + 975 < alpha) return alpha;
@@ -1041,13 +1049,7 @@ static bool hasNonPawnMaterial(const Position& pos, int side) {
 }
 
 static int negamax(Position& pos, int depth, int alpha, int beta, int ply, bool allowNull) {
-    if ((++searchNodes & 511) == 0) {
-        pollSearchCursor();
-        if (searchNodes >= searchMaxNodes || isKeyPressed(KEY_NSPIRE_ESC)) {
-            searchAbort = true;
-            return 0;
-        }
-    }
+    if (checkSearchLimits()) return 0;
 
     if (ply > 0 && (pos.halfMove >= 100 || isSearchRepetition(pos.hash, ply))) return 0;
     if (ply < 64) searchPath[ply] = pos.hash;
@@ -1147,7 +1149,7 @@ static int negamax(Position& pos, int depth, int alpha, int beta, int ply, bool 
 }
 
 static bool findBestMove(Position pos, int maxDepth, int maxNodes, bool useQ, int noise,
-                         Move& outMove, int& outEvalWhite, DepthCallback onDepth = nullptr) {
+                         Move& outMove, int& outEvalWhite, DepthCallback onDepth = nullptr, int maxSec = 0) {
     Move moves[256];
     int n = genMoves(pos, moves, false);
     if (n == 0) return false;
@@ -1156,6 +1158,7 @@ static bool findBestMove(Position pos, int maxDepth, int maxNodes, bool useQ, in
     memset(historyTbl, 0, sizeof(historyTbl));
     searchNodes = 0;
     searchMaxNodes = maxNodes;
+    searchDeadline = (maxSec > 0) ? (time(NULL) + maxSec) : 0;
     searchAbort = false;
     searchUseQ = useQ;
     searchDepthReached = 1;
@@ -1220,6 +1223,7 @@ static bool findBestMove(Position pos, int maxDepth, int maxNodes, bool useQ, in
         if (bestScore > 28000 || bestScore < -28000) break;
     }
 
+    searchDeadline = 0;
     outMove = bestOverall;
     outEvalWhite = bestScore * pos.side;
     return true;
@@ -1294,11 +1298,11 @@ static void extractPV(Position pos, char* outBuf, int bufSz, int maxPlies = 5) {
 
 static void formatEval(int evalWhite, char* out, int sz) {
     if (evalWhite > 28000) {
-        int m = (29001 - evalWhite + 1) / 2;
-        snprintf(out, sz, "+M%d", std::max(1, m));
+        int m = std::max(1, (29000 - evalWhite + 1) / 2);
+        snprintf(out, sz, "+M%d", m);
     } else if (evalWhite < -28000) {
-        int m = (29001 + evalWhite + 1) / 2;
-        snprintf(out, sz, "-M%d", std::max(1, m));
+        int m = std::max(1, (29000 + evalWhite + 1) / 2);
+        snprintf(out, sz, "-M%d", m);
     } else {
         int tenths = abs(evalWhite) / 10;
         snprintf(out, sz, "%c%d.%d", (evalWhite >= 0) ? '+' : '-', tenths / 10, tenths % 10);
@@ -1318,8 +1322,17 @@ static void buildTacticalTip(Position pos, const Move& m, int evalWhite, char* o
     bool givesChk = inCheck(pos, pos.side);
     unmakeMove(pos, m, u);
 
-    if (oppN == 0 && givesChk) { strcpy(outTip, "Checkmate!"); return; }
-    if (sideEval > 28000)      { strcpy(outTip, "Forces Mate"); return; }
+    if (oppN == 0 && givesChk) { strcpy(outTip, "Mate in 1!"); return; }
+    if (sideEval > 28000) {
+        int mateN = std::max(1, (29000 - sideEval + 1) / 2);
+        snprintf(outTip, 18, "Mate in %d!", mateN);
+        return;
+    }
+    if (sideEval < -28000) {
+        int mateN = std::max(1, (29000 + sideEval + 1) / 2);
+        snprintf(outTip, 18, "Mated in %d", mateN);
+        return;
+    }
     if (m.flags & FL_PROMO)    { strcpy(outTip, "Promotes!"); return; }
     if (capPt == 5)            { strcpy(outTip, "Wins Queen"); return; }
     if (capPt == 4)            { strcpy(outTip, "Wins Rook"); return; }
@@ -1491,7 +1504,6 @@ static int getDirKey() {
     return 0;
 }
 
-// Smoothly moves the board selector while the engine is thinking
 static void pollSearchCursor() {
     if (gScreen != 1 || gPromoOpen) return;
 
@@ -1774,7 +1786,6 @@ static void renderMenu() {
     Theme& th = THEMES[gThemeIdx];
     fillRect(0, 0, SCR_W, SCR_H, COL_BG);
 
-    // Rounded chess.com header pill
     fillRoundRect(14, 6, 292, 28, 14, COL_CARD);
     drawRoundRect(14, 6, 292, 28, 14, COL_BORDER);
 
@@ -1788,17 +1799,17 @@ static void renderMenu() {
 
     drawTextCentered(SCR_W / 2 - 26, 13, "chess.com", COL_GREEN, 2);
 
-    // Elo pill badge
     char eloBuf[20];
     snprintf(eloBuf, sizeof(eloBuf), "%d Elo", gPlayerElo);
     fillRoundRect(202, 12, 70, 16, 8, rgb(56, 48, 26));
     drawRoundRect(202, 12, 70, 16, 8, rgb(224, 180, 56));
     drawTextCentered(237, 17, eloBuf, rgb(255, 218, 92), 1);
 
-    const char* modeNames[3] = {"Bots", "2-Player", "Puzzles"};
+    const char* playLabels[3] = {"Play Bots", "Play 2-Player", "Play Puzzles"};
+    const char* modeNames[3]  = {"Bots", "2-Player", "Puzzles"};
     const Level& lv = LEVELS[gLevelIdx];
     char rowTxt[10][36];
-    strcpy(rowTxt[0], "Play");
+    strcpy(rowTxt[0], playLabels[gPlayModeSel]);
     strcpy(rowTxt[1], "Analysis");
     strcpy(rowTxt[2], "Stats");
     strcpy(rowTxt[3], gHasSaveFile ? "Resume Game" : "Resume (Empty)");
@@ -1897,7 +1908,6 @@ static void renderGame(int hideSq, bool blitNow) {
     const int sqSz = 26, boardPx = 208, ox = 16, oy = 16;
     bool fl = isBoardFlipped();
 
-    // Rounded Eval Bar
     int evalBarX = 4, evalBarW = 8;
     int clamped = std::max(-800, std::min(800, gEvalWhite));
     int whiteH = boardPx / 2 + (clamped * (boardPx / 2)) / 800;
@@ -1975,12 +1985,10 @@ static void renderGame(int hideSq, bool blitNow) {
         }
     }
 
-    // Polished Right Sidebar Cards
     int sx = ox + boardPx + 14;
     int sw = SCR_W - sx - 4;
     char buf[28];
 
-    // Top Status & Info Card
     fillRoundRect(sx - 2, 10, sw + 2, 92, 8, COL_CARD);
     drawRoundRect(sx - 2, 10, sw + 2, 92, 8, COL_BORDER);
 
@@ -2022,7 +2030,6 @@ static void renderGame(int hideSq, bool blitNow) {
         drawText(sx + 2, yOff + 22, gAccTag, gAccCol, 1);
     }
 
-    // Bottom Controls Card
     fillRoundRect(sx - 2, 108, sw + 2, 114, 8, COL_CARD);
     drawRoundRect(sx - 2, 108, sw + 2, 114, 8, COL_BORDER);
     drawText(sx + 3, 114, "A: Analyze", rgb(92, 202, 248),  1);
@@ -2080,7 +2087,7 @@ static void renderAnalysis(bool searching) {
 
     drawTextCentered(SCR_W / 2, 214,
                      searching ? "Returning to board when complete..."
-                               : "Enter: Deep Search  |  B: Play Best  |  Esc: Board",
+                               : "Enter: Deep Search (4s)  |  B: Play Best  |  Esc: Board",
                      rgb(146, 142, 136), 1);
     lcd_blit(fb, SCR_320x240_565);
 }
@@ -2108,7 +2115,8 @@ static void runDeepAnalysisAndReturn() {
     renderAnalysis(true);
     Move hm;
     int evW = gEvalWhite;
-    if (findBestMove(gPos, 12, 1500000, true, 0, hm, evW, onDeepSearchDepth)) {
+    // Fast 4-second / 300k-node cap so it never hangs
+    if (findBestMove(gPos, 10, 300000, true, 0, hm, evW, onDeepSearchDepth, 4)) {
         gHintMove = hm;
         gHasHint = true;
         gEvalWhite = evW;
@@ -2178,7 +2186,7 @@ static void runAITurn() {
     if (gLevelIdx >= 2 && tryOpeningBook(gPos, gMoveNum, aiMove)) {
         gotMove = true;
     } else {
-        gotMove = findBestMove(gPos, lv.maxDepth, lv.maxNodes, lv.useQ, lv.noise, aiMove, evW);
+        gotMove = findBestMove(gPos, lv.maxDepth, lv.maxNodes, lv.useQ, lv.noise, aiMove, evW, nullptr, 5);
     }
 
     if (gotMove) {
@@ -2301,7 +2309,7 @@ static void runHint(int depth, int nodes) {
     if (gScreen == 1) renderGame();
     Move hm;
     int evW = gEvalWhite;
-    if (findBestMove(gPos, depth, nodes, true, 0, hm, evW)) {
+    if (findBestMove(gPos, depth, nodes, true, 0, hm, evW, nullptr, 3)) {
         gHintMove = hm;
         gHasHint = true;
         formatMove(gPos, hm, gHintTxt);
